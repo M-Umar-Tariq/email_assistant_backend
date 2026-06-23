@@ -19,7 +19,6 @@ urlpatterns = [
     path("auth/", include("api.controllers.auth.urls")),
     path("mailboxes/", include("api.controllers.mailboxes.urls")),
     path("emails/", include("api.controllers.emails.urls")),
-    path("follow-ups/", include("api.controllers.follow_ups.urls")),
     path("briefing/", include("api.controllers.briefing.urls")),
     path("analytics/", include("api.controllers.analytics.urls")),
     path("ai/", include("api.controllers.ai.urls")),

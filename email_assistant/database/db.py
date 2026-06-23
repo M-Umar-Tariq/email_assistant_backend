@@ -33,9 +33,6 @@ def mailboxes_col():
 def email_metadata_col():
     return get_db()["email_metadata"]
 
-def follow_ups_col():
-    return get_db()["follow_ups"]
-
 def user_settings_col():
     return get_db()["user_settings"]
 
@@ -136,7 +133,7 @@ def ensure_qdrant_collection(vector_size: int = 1536):
             ),
         )
     # Payload indexes for efficient filtering
-    keyword_fields = ("email_id", "user_id", "mailbox_id", "category", "priority")
+    keyword_fields = ("email_id", "user_id", "mailbox_id", "priority")
     for field_name in keyword_fields:
         try:
             client.create_payload_index(
@@ -197,7 +194,6 @@ def ensure_indexes():
     _safe_create_index(mailboxes_col(), [("user_id", 1)])
     _safe_create_index(email_metadata_col(), [("user_id", 1), ("mailbox_id", 1), ("date", -1)])
     _safe_create_index(email_metadata_col(), [("user_id", 1), ("message_id", 1), ("mailbox_id", 1)], unique=True)
-    _safe_create_index(follow_ups_col(), [("user_id", 1), ("status", 1)])
     _safe_create_index(refresh_tokens_col(), "expires_at", expireAfterSeconds=0)
     _safe_create_index(agent_profiles_col(), "user_id", unique=True)
     _safe_create_index(meetings_col(), [("user_id", 1), ("start", 1)])

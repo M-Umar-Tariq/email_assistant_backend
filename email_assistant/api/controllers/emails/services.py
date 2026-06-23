@@ -15,12 +15,15 @@ from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
 from database.db import (
     email_metadata_col,
     mailboxes_col,
-    follow_ups_col,
     email_attachments_col,
     meetings_col,
     get_qdrant,
 )
 from api.utils.email_body import clean_email_body
+from api.utils.flag_sync import (
+    stamp_local_flag_fields,
+    confirm_imap_flags_synced,
+)
 from api.utils.qdrant_helpers import (
     get_email_content,
     get_emails_content_batch,
@@ -367,7 +370,6 @@ def folder_counts(user_id: str, mailbox_id: str | None = None) -> dict:
 def list_emails(
     user_id: str,
     mailbox_id: str | None = None,
-    category: str | None = None,
     unread_only: bool = False,
     from_email: str | None = None,
     subject: str | None = None,
@@ -452,12 +454,9 @@ def list_emails(
     if starred_only:
         query["starred"] = True
 
-    # Pre-filter email IDs from Qdrant when filtering by category, sender, or
+    # Pre-filter email IDs from Qdrant when filtering by sender or
     # participant tokens (sender/recipient names + addresses).
     id_filter: list[str] | None = None
-    if category:
-        qdrant_emails = scroll_all_chunk0(user_id, mailbox_id=mailbox_id, category=category)
-        id_filter = [e["email_id"] for e in qdrant_emails if e.get("email_id")]
     sender_email = (from_email or "").strip()
     if sender_email:
         sender_ids = get_email_ids_by_sender(user_id, sender_email, mailbox_id)
@@ -681,14 +680,28 @@ def update_email(user_id: str, email_id: str, data: dict) -> dict | None:
     meta = email_metadata_col().find_one({"_id": email_id, "user_id": user_id})
     if not meta:
         return None
+    patch = stamp_local_flag_fields(data) if ("read" in data or "starred" in data) else data
     email_metadata_col().update_one(
-        {"_id": email_id, "user_id": user_id}, {"$set": data}
+        {"_id": email_id, "user_id": user_id}, {"$set": patch}
     )
     if "read" in data:
-        _sync_read_to_imap(user_id, meta, data["read"])
+        _imap_bg_flag_sync(
+            user_id,
+            [email_id],
+            _sync_read_to_imap,
+            user_id,
+            meta,
+            data["read"],
+        )
     if "starred" in data:
-        mailbox_services.set_email_starred_on_imap(
-            user_id, meta["mailbox_id"], meta["message_id"], data["starred"]
+        _imap_bg_flag_sync(
+            user_id,
+            [email_id],
+            mailbox_services.set_email_starred_on_imap,
+            user_id,
+            meta["mailbox_id"],
+            meta["message_id"],
+            data["starred"],
         )
     return get_email(user_id, email_id)
 
@@ -718,6 +731,18 @@ def archive_email(user_id: str, email_id: str) -> bool:
 def _imap_bg(fn, *args) -> None:
     """Run an IMAP side-effect in a daemon thread so it never blocks the HTTP response."""
     threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def _imap_bg_flag_sync(user_id: str, email_ids: list[str], fn, *args) -> None:
+    """Run IMAP flag sync in background, then mark DB rows as IMAP-confirmed."""
+
+    def _run() -> None:
+        try:
+            fn(*args)
+        finally:
+            confirm_imap_flags_synced(user_id, email_ids)
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def trash_email(user_id: str, email_id: str) -> bool:
@@ -771,7 +796,6 @@ def delete_email(user_id: str, email_id: str) -> bool:
 
     email_metadata_col().delete_one({"_id": email_id, "user_id": user_id})
     email_attachments_col().delete_many({"email_id": email_id, "user_id": user_id})
-    follow_ups_col().delete_many({"email_id": email_id, "user_id": user_id})
     meetings_col().delete_many({"email_id": email_id, "user_id": user_id})
 
     try:
@@ -844,16 +868,20 @@ def bulk_update_emails(user_id: str, email_ids: list[str], data: dict) -> dict:
     if not update_fields:
         return {"processed": 0, "failed": email_ids}
 
+    update_fields = stamp_local_flag_fields(update_fields)
     ids = [m["_id"] for m in metas]
     email_metadata_col().update_many(
         {"_id": {"$in": ids}, "user_id": user_id},
         {"$set": update_fields},
     )
 
+    str_ids = [str(i) for i in ids]
     by_mailbox = _group_metas_by_mailbox(metas)
     for mb_id, mids in by_mailbox.items():
         if "read" in update_fields:
-            _imap_bg(
+            _imap_bg_flag_sync(
+                user_id,
+                str_ids,
                 mailbox_services.bulk_set_flag_on_imap,
                 user_id,
                 mb_id,
@@ -862,7 +890,9 @@ def bulk_update_emails(user_id: str, email_ids: list[str], data: dict) -> dict:
                 update_fields["read"],
             )
         if "starred" in update_fields:
-            _imap_bg(
+            _imap_bg_flag_sync(
+                user_id,
+                str_ids,
                 mailbox_services.bulk_set_flag_on_imap,
                 user_id,
                 mb_id,
@@ -966,7 +996,6 @@ def bulk_delete_emails(user_id: str, email_ids: list[str]) -> dict:
     ids = [m["_id"] for m in metas]
     email_metadata_col().delete_many({"_id": {"$in": ids}, "user_id": user_id})
     email_attachments_col().delete_many({"email_id": {"$in": ids}, "user_id": user_id})
-    follow_ups_col().delete_many({"email_id": {"$in": ids}, "user_id": user_id})
     meetings_col().delete_many({"email_id": {"$in": ids}, "user_id": user_id})
 
     try:
@@ -1371,7 +1400,6 @@ def delete_all_emails(user_id: str) -> dict:
 
     result = email_metadata_col().delete_many({"user_id": user_id})
     deleted_count = result.deleted_count
-    follow_ups_col().delete_many({"user_id": user_id})
     email_attachments_col().delete_many({"user_id": user_id})
     meetings_col().delete_many(
         {
@@ -1585,7 +1613,6 @@ def _merge_email(mongo_doc: dict, qdrant_content: dict) -> dict:
         "has_attachment": qdrant_content.get("has_attachment", False),
         "attachments": qdrant_content.get("attachments", []),
         "priority": priority,
-        "category": qdrant_content.get("category"),
         "ai_summary": None,
         "sentiment_score": None,
         "replied_at": mongo_doc.get("replied_at"),

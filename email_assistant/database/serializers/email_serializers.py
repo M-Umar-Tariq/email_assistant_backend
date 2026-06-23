@@ -15,7 +15,6 @@ class EmailListResponseSerializer(serializers.Serializer):
     labels = serializers.ListField(child=serializers.CharField())
     has_attachment = serializers.BooleanField()
     priority = serializers.CharField()
-    category = serializers.CharField(allow_null=True)
     ai_summary = serializers.CharField(allow_null=True)
     sentiment_score = serializers.FloatField(allow_null=True)
     snoozed_until = serializers.DateTimeField(allow_null=True)

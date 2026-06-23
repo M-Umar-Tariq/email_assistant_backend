@@ -1,5 +1,5 @@
 """
-Action executor for AI/voice actions.
+Action executor for AI agent actions.
 Supports read/open/search actions, compose/reply/forward, and mailbox actions.
 """
 
@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 
 from bson import ObjectId
 
-from database.db import mailboxes_col, follow_ups_col, email_metadata_col
+from database.db import mailboxes_col, email_metadata_col
 from api.utils.qdrant_helpers import get_email_content
 from api.utils.llm import chat
 
@@ -27,7 +27,6 @@ def execute_action(user_id: str, action: dict) -> dict:
         "send_reply": _exec_send_reply,
         "reply_all": _exec_reply_all,
         "send_whatsapp": _exec_send_whatsapp,
-        "set_reminder": _exec_set_reminder,
         "forward_email": _exec_forward_email,
         "move_to_trash": _exec_trash_email,
         "trash_email": _exec_trash_email,
@@ -54,12 +53,32 @@ def execute_action(user_id: str, action: dict) -> dict:
         ok = result.get("marked", 1)
         status = "completed" if ok else "failed"
         log = _log(user_id, action, status, result.get("details", ""))
-        for key in ("emails", "email", "draft", "marked", "failed"):
+        for key in ("emails", "email", "draft", "marked", "failed", "email_ids", "scope"):
             if key in result:
                 log[key] = result[key]
         return log
     except Exception as exc:
         return _log(user_id, action, "failed", str(exc))
+
+
+_AFFECT_ID_CAP = 500
+
+
+def _bulk_action_result(
+    details: str,
+    ids: list[str],
+    done: int,
+    fail: int,
+    *,
+    scope: str | None = None,
+) -> dict:
+    """Standard bulk executor payload; includes email_ids when the set is small enough."""
+    out: dict = {"details": details, "marked": done, "failed": fail}
+    if scope:
+        out["scope"] = scope
+    if len(ids) <= _AFFECT_ID_CAP:
+        out["email_ids"] = ids
+    return out
 
 
 # ── Bulk resolution ────────────────────────────────────────────────────────────
@@ -706,26 +725,6 @@ def _exec_send_whatsapp(user_id: str, action: dict) -> dict:
     return {"details": f"WhatsApp sent to {to_num} (SID: {msg.sid})"}
 
 
-def _exec_set_reminder(user_id: str, action: dict) -> dict:
-    hours = int(action.get("hours", 24))
-    if hours < 0:
-        hours = 24
-    now = datetime.now(timezone.utc)
-    due = now + timedelta(hours=hours)
-    email_id = _resolve_single_email_id(user_id, action)
-    follow_ups_col().insert_one({
-        "user_id": user_id,
-        "email_id": email_id,
-        "due_date": due,
-        "status": "pending",
-        "auto_reminder_sent": False,
-        "days_waiting": 0,
-        "created_at": now,
-        "updated_at": now,
-    })
-    return {"details": f"Reminder set for {due.strftime('%Y-%m-%d %H:%M UTC')}"}
-
-
 # Forward / Trash / Archive / Mark / Snooze / Delete
 
 
@@ -773,10 +772,10 @@ def _exec_trash_email(user_id: str, action: dict) -> dict:
     res = bulk_trash_emails(user_id, ids)
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Moved {done} email(s) to trash" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Moved {done} email(s) to trash" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_archive_email(user_id: str, action: dict) -> dict:
@@ -788,10 +787,10 @@ def _exec_archive_email(user_id: str, action: dict) -> dict:
     res = bulk_archive_emails(user_id, ids)
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Archived {done} email(s)" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Archived {done} email(s)" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_mark_read(user_id: str, action: dict) -> dict:
@@ -803,10 +802,10 @@ def _exec_mark_read(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"read": True})
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Marked {done} email(s) as read" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Marked {done} email(s) as read" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_mark_all_read(user_id: str, action: dict) -> dict:
@@ -826,11 +825,10 @@ def _exec_mark_all_read(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"read": True})
     marked = int(res.get("processed", 0) or 0)
     failed = len(res.get("failed", []) or [])
-    return {
-        "details": f"Marked {marked} inbox email(s) as read" + (f" ({failed} failed)" if failed else ""),
-        "marked": marked,
-        "failed": failed,
-    }
+    return _bulk_action_result(
+        f"Marked {marked} inbox email(s) as read" + (f" ({failed} failed)" if failed else ""),
+        ids, marked, failed, scope="all_unread_inbox",
+    )
 
 
 def _exec_mark_all_unread(user_id: str, action: dict) -> dict:
@@ -850,11 +848,10 @@ def _exec_mark_all_unread(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"read": False})
     marked = int(res.get("processed", 0) or 0)
     failed = len(res.get("failed", []) or [])
-    return {
-        "details": f"Marked {marked} inbox email(s) as unread" + (f" ({failed} failed)" if failed else ""),
-        "marked": marked,
-        "failed": failed,
-    }
+    return _bulk_action_result(
+        f"Marked {marked} inbox email(s) as unread" + (f" ({failed} failed)" if failed else ""),
+        ids, marked, failed, scope="all_read_inbox",
+    )
 
 
 def _exec_mark_unread(user_id: str, action: dict) -> dict:
@@ -866,10 +863,10 @@ def _exec_mark_unread(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"read": False})
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Marked {done} email(s) as unread" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Marked {done} email(s) as unread" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_star_email(user_id: str, action: dict) -> dict:
@@ -881,10 +878,10 @@ def _exec_star_email(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"starred": True})
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Starred {done} email(s)" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Starred {done} email(s)" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_unstar_email(user_id: str, action: dict) -> dict:
@@ -896,10 +893,10 @@ def _exec_unstar_email(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"starred": False})
     done = int(res.get("processed", 0) or 0)
     fail = len(res.get("failed", []) or [])
-    return {
-        "details": f"Unstarred {done} email(s)" + (f" ({fail} failed)" if fail else ""),
-        "marked": done, "failed": fail,
-    }
+    return _bulk_action_result(
+        f"Unstarred {done} email(s)" + (f" ({fail} failed)" if fail else ""),
+        ids, done, fail,
+    )
 
 
 def _exec_mark_all_starred(user_id: str, action: dict) -> dict:
@@ -918,10 +915,10 @@ def _exec_mark_all_starred(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"starred": True})
     marked = int(res.get("processed", 0) or 0)
     failed = len(res.get("failed", []) or [])
-    return {
-        "details": f"Starred {marked} inbox email(s)" + (f" ({failed} failed)" if failed else ""),
-        "marked": marked, "failed": failed,
-    }
+    return _bulk_action_result(
+        f"Starred {marked} inbox email(s)" + (f" ({failed} failed)" if failed else ""),
+        ids, marked, failed, scope="all_inbox",
+    )
 
 
 def _exec_mark_all_unstarred(user_id: str, action: dict) -> dict:
@@ -941,10 +938,10 @@ def _exec_mark_all_unstarred(user_id: str, action: dict) -> dict:
     res = bulk_update_emails(user_id, ids, {"starred": False})
     marked = int(res.get("processed", 0) or 0)
     failed = len(res.get("failed", []) or [])
-    return {
-        "details": f"Unstarred {marked} inbox email(s)" + (f" ({failed} failed)" if failed else ""),
-        "marked": marked, "failed": failed,
-    }
+    return _bulk_action_result(
+        f"Unstarred {marked} inbox email(s)" + (f" ({failed} failed)" if failed else ""),
+        ids, marked, failed, scope="all_starred_inbox",
+    )
 
 
 def _exec_snooze_email(user_id: str, action: dict) -> dict:

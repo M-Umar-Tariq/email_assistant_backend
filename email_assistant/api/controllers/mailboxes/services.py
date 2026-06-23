@@ -15,6 +15,7 @@ from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 
 from api.utils.email_body import clean_email_body, collapse_long_urls_in_html
+from api.utils.flag_sync import merge_imap_read_starred
 from api.utils.attachment_text import extract_attachments_from_message
 from django.conf import settings
 from django.core import signing
@@ -24,7 +25,6 @@ from database.db import (
     mailboxes_col,
     email_metadata_col,
     email_attachments_col,
-    follow_ups_col,
     meetings_col,
     get_qdrant,
     ensure_qdrant_collection,
@@ -365,7 +365,7 @@ def update_mailbox(user_id: str, mailbox_id: str, data: dict) -> dict | None:
 
 
 def _invalidate_agent_cache(user_id: str) -> None:
-    """Drop the voice agent's in-memory cache when mailbox state changes."""
+    """Drop the agent's in-memory cache when mailbox state changes."""
     try:
         from api.controllers.agent.services import invalidate_user_cache
         invalidate_user_cache(user_id)
@@ -376,11 +376,8 @@ def _invalidate_agent_cache(user_id: str) -> None:
 def delete_mailbox(user_id: str, mailbox_id: str) -> bool:
     result = mailboxes_col().delete_one({"_id": ObjectId(mailbox_id), "user_id": user_id})
     if result.deleted_count:
-        # Delete follow-ups that reference emails from this mailbox (before we delete metadata)
         email_ids = list(email_metadata_col().distinct("_id", {"user_id": user_id, "mailbox_id": mailbox_id}))
         email_id_strs = [str(eid) for eid in email_ids]
-        if email_id_strs:
-            follow_ups_col().delete_many({"user_id": user_id, "email_id": {"$in": email_id_strs}})
         # Calendar: manual meetings tagged with this mailbox + email-derived meetings for its messages
         meet_or: list[dict] = [{"mailbox_id": mailbox_id}]
         if email_id_strs:
@@ -636,6 +633,9 @@ def sync_mailbox(
                     "date": 1,
                     "imap_uid": 1,
                     "reply_count": 1,
+                    "local_flags_at": 1,
+                    "imap_flags_synced_at": 1,
+                    "flags_outbound_pending": 1,
                     "thread_replies": {"$slice": 1},
                 },
             ))
@@ -669,11 +669,9 @@ def sync_mailbox(
                     uid_i = int(uid)
                     if existing.get("imap_uid") != uid_i:
                         flag_updates["imap_uid"] = uid_i
-                    # Thread-parent unread/read is owned by local thread logic.
-                    if not existing.get("thread_replies") and existing.get("read") != is_read:
-                        flag_updates["read"] = is_read
-                    if existing.get("starred") != is_starred:
-                        flag_updates["starred"] = is_starred
+                    flag_updates.update(
+                        merge_imap_read_starred(existing, is_read, is_starred)
+                    )
                     if is_replied and not existing.get("replied_at"):
                         flag_updates["replied_at"] = existing.get("date", datetime.now(timezone.utc)).isoformat() if isinstance(existing.get("date"), datetime) else datetime.now(timezone.utc).isoformat()
                         flag_updates["reply_count"] = existing.get("reply_count", 0) + 1
@@ -883,7 +881,7 @@ def sync_mailbox(
                 if e["date"] and e["date"] >= start_of_today:
                     ai_classifications.append(next(classify_iter))
                 else:
-                    ai_classifications.append({"priority": "medium", "category": None})
+                    ai_classifications.append({"priority": "medium"})
 
             # 3d) Custom label assignment using user's ai_label_rules (respect auto_labeling)
             try:
@@ -933,7 +931,6 @@ def sync_mailbox(
             for email_data, ai_cls, email_labels in zip(parsed_batch, ai_classifications, batch_labels):
                 try:
                     ai_priority = ai_cls.get("priority", "medium")
-                    ai_category = ai_cls.get("category")
                     date_iso = email_data["date"].isoformat() if email_data["date"] else ""
                     to_json = json.dumps(email_data["to"]) if email_data["to"] else "[]"
 
@@ -1007,7 +1004,6 @@ def sync_mailbox(
                             "preview": email_data["preview"],
                             "has_attachment": email_data["has_attachment"],
                             "priority": ai_priority,
-                            "category": ai_category or "",
                         }
                         if idx == 0:
                             payload["body_html"] = safe_html
@@ -1294,7 +1290,6 @@ def _adopt_orphan_replies(
             except Exception:
                 pass
             try:
-                follow_ups_col().delete_many({"user_id": user_id, "email_id": orphan_id})
                 email_attachments_col().delete_many({"email_id": orphan_id, "user_id": user_id})
             except Exception:
                 pass
@@ -1566,6 +1561,9 @@ def _refresh_tracked_imap_flags(
         "replied_at": 1,
         "date": 1,
         "reply_count": 1,
+        "local_flags_at": 1,
+        "imap_flags_synced_at": 1,
+        "flags_outbound_pending": 1,
         "thread_replies": {"$slice": 1},
     }
     docs: list = []
@@ -1615,13 +1613,7 @@ def _refresh_tracked_imap_flags(
             is_starred = b"\\Flagged" in flags
             is_replied = b"\\Answered" in flags
             flag_updates: dict = {}
-            # For thread-parent rows we manage unread/read locally based on
-            # incoming thread replies. If we always mirrored parent IMAP
-            # \\Seen here, a fresh reply could immediately flip back to read.
-            if not doc.get("thread_replies") and doc.get("read") != is_read:
-                flag_updates["read"] = is_read
-            if doc.get("starred") != is_starred:
-                flag_updates["starred"] = is_starred
+            flag_updates.update(merge_imap_read_starred(doc, is_read, is_starred))
             if is_replied and not doc.get("replied_at"):
                 ex_dt = doc.get("date")
                 flag_updates["replied_at"] = (

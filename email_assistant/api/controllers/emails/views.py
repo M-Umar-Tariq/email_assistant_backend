@@ -103,7 +103,6 @@ def email_list(request):
     data = services.list_emails(
         user_id=request.user_id,
         mailbox_id=request.query_params.get("mailbox_id"),
-        category=request.query_params.get("category"),
         unread_only=request.query_params.get("unread_only", "").lower() == "true",
         from_email=request.query_params.get("from_email") or None,
         subject=request.query_params.get("subject") or None,

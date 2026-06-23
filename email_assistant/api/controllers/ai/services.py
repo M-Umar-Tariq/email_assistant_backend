@@ -1,11 +1,12 @@
 """
-AI assistant: hybrid retrieval — date-range scan for broad queries, vector search for specific ones.
-Content from Qdrant; mutable state from MongoDB.
+AI assistant: LLM orchestrator routes queries and plans retrieval;
+content from Qdrant + MongoDB.
 """
 
 import json
 import re
-from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -15,204 +16,499 @@ from database.db import get_qdrant, email_metadata_col, mailboxes_col
 from api.utils.embedding import embed_text
 from api.utils.rerank import rerank
 from api.utils.llm import chat, chat_multi, chat_with_images, chat_json
-from api.utils.qdrant_helpers import get_email_content, get_emails_content_batch
-
-
-# ── Query analysis ────────────────────────────────────────────────────────────
-
-_TIME_PATTERNS = [
-    (r"\btoday\b|\bآج\b|\baaj\b|\babhi\b|\bfil\s*waqt\b", "today"),
-    (r"\byesterday\b|\bkal\b|\bگزشتہ\b", "yesterday"),
-    (r"\bparso\b|\bday\s+before\s+yesterday\b", "day_before_yesterday"),
-    (r"\bthis\s+week\b|\bis\s+week\b|\bis\s+hafte\b", "this_week"),
-    (r"\blast\s+week\b|\bpichle\s+hafte\b|\bguzishta\s+hafte\b", "last_week"),
-    (r"\bthis\s+month\b|\bis\s+month\b|\bis\s+mahine\b|\bis\s+maheene\b", "this_month"),
-    (r"\blast\s+month\b|\bpichle\s+month\b|\bpichle\s+mahine\b", "last_month"),
-    (r"\blast\s+(\d+)\s+days?\b|\bpichle\s+(\d+)\s+din\b|\bguzishta\s+(\d+)\s+din\b", "last_n_days"),
-    (r"\blast\s+(\d+)\s+hours?\b|\bpichle\s+(\d+)\s+ghante?\b", "last_n_hours"),
-    (r"\bthis\s+year\b|\bis\s+saal\b|\bis\s+year\b", "this_year"),
-    (r"\ball\s+emails?\b|\bsari?\s+emails?\b|\bsab\s+emails?\b|\btamam\b", "all"),
-]
-
-_BROAD_KEYWORDS = re.compile(
-    r"\bsummar|overview|recap|digest|highlights?|briefing|report\b"
-    r"|\bcount|how\s+many|kitni|kitne\b"
-    r"|\blist\s+(all|every|sab|sari)\b"
-    r"|\bsummary\b|\bخلاصہ\b",
-    re.I,
+from api.utils.qdrant_helpers import (
+    get_email_content,
+    get_email_ids_by_sender,
+    get_emails_content_batch,
 )
 
-# "Latest/newest/most recent email" must use date order, not vector search
-_LATEST_EMAIL_PATTERN = re.compile(
-    r"\b(latest|newest|most\s+recent|last|recent)\s+(email|mail|message)\b"
-    r"|\b(last|latest|newest)\s+email\b"
-    r"|\bwhat(?:'s| is)\s+my\s+latest\s+email\b",
-    re.I,
-)
+FULL_EMAIL_CUTOFF = 35
+_EMAIL_ADDR_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
 
-def _detect_time_range(query: str, tz: ZoneInfo | None = None) -> tuple[str | None, datetime | None, datetime | None]:
-    """Return (range_label, start_dt, end_dt) or (None, None, None).
-    All boundaries are computed in the user's local timezone, then converted
-    to UTC so MongoDB queries (which store dates in UTC) work correctly."""
-    now_utc = datetime.now(timezone.utc)
-    now_local = now_utc.astimezone(tz) if tz else now_utc
-    q_lower = query.lower()
+# ── Shared helpers ────────────────────────────────────────────────────────────
 
-    def _local_midnight(dt: datetime) -> datetime:
-        """Midnight of the given day in user's timezone, returned as UTC."""
-        midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        return midnight.astimezone(timezone.utc) if tz else midnight
+def _parse_tz(user_tz: str | None) -> ZoneInfo | None:
+    if not user_tz:
+        return None
+    try:
+        return ZoneInfo(user_tz)
+    except Exception:
+        return None
 
-    for pattern, label in _TIME_PATTERNS:
-        m = re.search(pattern, q_lower)
-        if not m:
+
+def _format_now(user_tz: str | None) -> str:
+    now = datetime.now(timezone.utc)
+    tz = _parse_tz(user_tz)
+    if tz:
+        return now.astimezone(tz).strftime(f"%A, %B %d, %Y %H:%M ({user_tz})")
+    return now.strftime("%A, %B %d, %Y %H:%M UTC")
+
+
+def _content_from_meta(m: dict) -> dict:
+    eid = str(m["_id"])
+    date_val = m.get("date")
+    date_str = date_val.isoformat() if isinstance(date_val, datetime) else str(date_val or "")
+    return {
+        "email_id": eid,
+        "subject": m.get("subject", ""),
+        "from_name": m.get("from_name", ""),
+        "from_email": m.get("from_email", ""),
+        "to": m.get("to", []),
+        "date": date_str,
+        "preview": m.get("preview", ""),
+        "has_attachment": bool(m.get("has_attachment", False)),
+        "priority": m.get("priority", "medium"),
+        "body_chunk": m.get("preview", ""),
+        "attachment_text": "",
+    }
+
+
+def _extract_sender_emails(text: str) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in _EMAIL_ADDR_RE.findall(text or ""):
+        addr = raw.strip().lower()
+        if addr and addr not in seen:
+            seen.add(addr)
+            ordered.append(addr)
+    return ordered
+
+
+def merge_email_lists(
+    primary_contents: list[dict],
+    primary_metas: list[dict],
+    extra_contents: list[dict],
+    extra_metas: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    seen = {c.get("email_id") for c in primary_contents if c.get("email_id")}
+    contents = list(primary_contents)
+    metas = list(primary_metas)
+    for c, m in zip(extra_contents, extra_metas):
+        eid = c.get("email_id")
+        if eid and eid in seen:
             continue
-
-        if label == "today":
-            start = _local_midnight(now_local)
-            return label, start, now_utc
-        if label == "yesterday":
-            start = _local_midnight(now_local - timedelta(days=1))
-            end = _local_midnight(now_local)
-            return label, start, end
-        if label == "day_before_yesterday":
-            start = _local_midnight(now_local - timedelta(days=2))
-            end = _local_midnight(now_local - timedelta(days=1))
-            return label, start, end
-        if label == "this_week":
-            start = _local_midnight(now_local - timedelta(days=now_local.weekday()))
-            return label, start, now_utc
-        if label == "last_week":
-            this_monday = _local_midnight(now_local - timedelta(days=now_local.weekday()))
-            start = this_monday - timedelta(days=7)
-            return label, start, this_monday
-        if label == "this_month":
-            start = _local_midnight(now_local.replace(day=1))
-            return label, start, now_utc
-        if label == "last_month":
-            first_this = _local_midnight(now_local.replace(day=1))
-            last_month_end = first_this - timedelta(seconds=1)
-            start = _local_midnight(last_month_end.astimezone(tz if tz else timezone.utc).replace(day=1))
-            return label, start, first_this
-        if label == "last_n_days":
-            n = int(next(g for g in m.groups() if g is not None))
-            start = _local_midnight(now_local - timedelta(days=n))
-            return label, start, now_utc
-        if label == "last_n_hours":
-            n = int(next(g for g in m.groups() if g is not None))
-            start = now_utc - timedelta(hours=n)
-            return label, start, now_utc
-        if label == "this_year":
-            start = _local_midnight(now_local.replace(month=1, day=1))
-            return label, start, now_utc
-        if label == "all":
-            return label, None, None
-
-    return None, None, None
+        contents.append(c)
+        metas.append(m)
+        if eid:
+            seen.add(eid)
+    return contents, metas
 
 
-def _is_broad_query(query: str) -> bool:
-    return bool(_BROAD_KEYWORDS.search(query))
-
-
-# ── Query intent → LLM context budget ─────────────────────────────────────────
-#
-# These limits control how many emails the LLM *sees* — NOT how many an action
-# can affect.  The executor resolves bulk actions (mark_read with from_email,
-# trash with keywords, etc.) against the full database, so the LLM only needs
-# enough context to understand intent and identify filter criteria.
-
-_ACTION_RE = re.compile(
-    r"\b(mark\s+as\s+read|mark\s+read|mark\s+as\s+unread|mark\s+unread"
-    r"|delete|trash|archive|snooze|forward|reply\s+to|send\s+reply"
-    r"|open|read\s+the|read\s+email|read\s+this|show\s+me"
-    r"|mark\s+all|read\s+all|unread\s+all|delete\s+all|trash\s+all"
-    r"|archive\s+all|all\s+emails?\s+as\s+read|all\s+emails?\s+as\s+unread"
-    r"|all\s+emails?\s+from)\b",
-    re.I,
-)
-_COUNT_RE = re.compile(r"\b(how\s+many|count|total|number\s+of|kitni|kitne)\b", re.I)
-_SINGLE_EMAIL_RE = re.compile(
-    r"\b(this\s+email|that\s+email|the\s+email\s+from|one\s+email)\b", re.I
-)
-
-_FAST_ACTION_VERBS = re.compile(
-    r"\b(?:mark\b.*\b(?:read|unread)|trash|delete|archive|snooze|remove)\b",
-    re.I,
-)
-_NEEDS_CONTENT_RE = re.compile(
-    r"\b(?:summar|explain|what|why|who|show|read\s+(?:the|this|my|that)|open"
-    r"|reply|forward|send|compose|draft|write|search|find|list)\b",
-    re.I,
-)
-
-_ATTACHMENT_QUERY_RE = re.compile(
-    r"\b(attachment|attachments|file|files|pdf|docx?|xlsx?|csv|pptx?|document|spreadsheet)\b"
-    r"|فائل|فائلز|اٹیچ(?:منٹ)?|attachment",
-    re.I,
-)
-
-_THREAD_QUERY_RE = re.compile(
-    r"\b(thread|conversation|email\s+chain|entire\s+chain|full\s+thread|poora\s+thread|puri\s+conversation)\b"
-    r"|تھریڈ|کنورسیشن",
-    re.I,
-)
-
-
-def _is_fast_action(query: str) -> bool:
-    """True for pure state-changing actions that don't need email bodies in the prompt.
-
-    Reference words like "it / this / that / latest / first" are NOT a reason to
-    leave the fast path: in fast mode we still provide a compact list of recent
-    emails (newest first), and chat history gives the AI enough signal to
-    resolve pronouns like "mark it as read" back to the right email ID.
-    """
-    return (
-        bool(_FAST_ACTION_VERBS.search(query))
-        and not _NEEDS_CONTENT_RE.search(query)
+def build_email_context_blocks(
+    contents: list[dict],
+    metas: list[dict],
+    tz: ZoneInfo | None = None,
+    *,
+    compact_only: bool = False,
+    compact_threshold: int = FULL_EMAIL_CUTOFF,
+    attachment_focus: bool = False,
+    thread_focus: bool = False,
+) -> tuple[str, list[dict], bool]:
+    use_compact = (
+        (compact_only or len(contents) > compact_threshold)
+        and not attachment_focus
+        and not thread_focus
     )
+    blocks: list[str] = []
+    sources: list[dict] = []
+    for i, (c, m) in enumerate(zip(contents, metas)):
+        if use_compact or (len(contents) > compact_threshold and i >= compact_threshold):
+            blocks.append(_build_email_block_compact(c, m, tz))
+        else:
+            blocks.append(_build_email_block_full(c, m, tz))
+        sources.append({"email_id": c.get("email_id", ""), "subject": c.get("subject", "")})
+    separator = "\n\n" if use_compact else "\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
+    return separator.join(blocks), sources, use_compact
 
 
-def _is_attachment_query(query: str) -> bool:
-    return bool(_ATTACHMENT_QUERY_RE.search(query))
+def build_retrieval_filter_note(
+    time_label: str | None,
+    plan: dict,
+    count: int,
+) -> str:
+    if time_label:
+        period = time_label.replace("_", " ")
+        return (
+            f"FILTER ACTIVE — The user asked about '{period}'. "
+            f"The {count} email(s) below are ALL emails found in that period. "
+            "Base your answer ONLY on these emails. "
+            "If the list is empty, say no emails were received in that period.\n\n"
+        )
+    if plan.get("read_filter") is False:
+        return (
+            f"FILTER ACTIVE — Showing unread emails only ({count} found). "
+            "Base your answer on these unread emails.\n\n"
+        )
+    if plan.get("starred_filter") is True:
+        return (
+            f"FILTER ACTIVE — Showing starred emails only ({count} found). "
+            "Base your answer on these starred emails.\n\n"
+        )
+    return ""
 
 
-def _is_thread_query(query: str) -> bool:
-    return bool(_THREAD_QUERY_RE.search(query))
+def history_to_messages(
+    history: list | None,
+    max_turns: int = 8,
+    *,
+    inject_source_hints: bool = False,
+) -> list[dict]:
+    messages: list[dict] = []
+    if not history:
+        return messages
+    for m in history[-max_turns:]:
+        raw_role = (m.get("role") or "user").lower()
+        role = "assistant" if raw_role in ("assistant", "ai", "bot") else "user"
+        content = (m.get("content") or "").strip()
+        if not content:
+            continue
+        if inject_source_hints and role == "assistant":
+            hint_lines = []
+            for s in m.get("sources") or []:
+                if not isinstance(s, dict):
+                    continue
+                eid = s.get("email_id") or s.get("emailId") or ""
+                subj = s.get("subject") or ""
+                if eid:
+                    hint_lines.append(f'  - ID: {eid}  Subject: "{subj}"')
+            if hint_lines:
+                content += (
+                    "\n\n[Emails referenced in this turn — use these exact IDs "
+                    "when the user follows up with pronouns like 'it', 'this', "
+                    "'that', 'these', or 'yeh/woh/ye wala':\n"
+                    + "\n".join(hint_lines)
+                    + "]"
+                )
+        messages.append({"role": role, "content": content})
+    return messages
 
 
-def _query_context_budget(query: str) -> dict:
-    """Decide how many emails the LLM needs in its context window.
+# ── LLM orchestrator (intent + email retrieval plan) ─────────────────────────
 
-    The executor handles the real bulk work at DB level, so the LLM only
-    needs enough emails to: understand the user's request, identify the
-    sender / subject / keywords, and produce a good answer."""
-    q = query.strip()
+def _format_history_snippet(history: list | None, max_turns: int = 4) -> str:
+    if not history:
+        return ""
+    lines: list[str] = []
+    for m in history[-max_turns:]:
+        role = (m.get("role") or "user").lower()
+        label = "Assistant" if role in ("assistant", "ai", "bot") else "User"
+        content = (m.get("content") or "").strip()
+        if content:
+            lines.append(f"{label}: {content[:400]}")
+    return "\n".join(lines)
 
-    if _SINGLE_EMAIL_RE.search(q) or _LATEST_EMAIL_PATTERN.search(q):
-        return {"limit": 5, "chunks": 40, "rerank": 25}
 
-    if _ACTION_RE.search(q):
-        return {"limit": 5, "chunks": 30, "rerank": 0}
+def _default_retrieval_plan() -> dict:
+    return {
+        "retrieval_mode": "semantic_search",
+        "email_limit": 20,
+        "vector_chunk_limit": 120,
+        "vector_rerank_cap": 70,
+        "attachments_only": False,
+        "expand_thread": False,
+        "compact_blocks_only": False,
+        "read_filter": None,
+        "starred_filter": None,
+        "time_period_label": None,
+        "date_from_utc": None,
+        "date_to_utc": None,
+        "action_only": False,
+    }
 
-    if _COUNT_RE.search(q):
-        return {"limit": 50, "chunks": 150, "rerank": 80}
 
-    if _is_attachment_query(q):
-        # Attachment/file queries need richer per-email payloads, so keep result
-        # set focused and let the prompt include full blocks instead of compact mode.
-        return {"limit": 12, "chunks": 200, "rerank": 120}
+_ORCHESTRATOR_SYSTEM_PROMPT = (
+    "You are the orchestrator for Smart Mail AI — an email assistant.\n"
+    "Analyze the user's LATEST message and return JSON with intent + optional retrieval plan.\n\n"
+    "INTENT (pick exactly one):\n"
+    "• email_related — mailbox, emails, inbox actions, summaries, counts, send/reply, "
+    "follow-ups referring to prior emails (\"mark it read\", \"that one\", \"yeh wala\")\n"
+    "• general — ONLY greetings, thanks, goodbye, or \"what can you do\" / who are you\n"
+    "• off_topic — anything outside email scope (food, homework, weather, coding trivia, etc.)\n"
+    "When unsure: email_related over others; off_topic over general if they want non-email help.\n\n"
+    "When intent is email_related, include a retrieval object (otherwise null):\n"
+    "• retrieval_mode: \"date_sorted\" | \"semantic_search\" | \"date_then_semantic_fallback\"\n"
+    "  - date_sorted: calendar periods (today/yesterday/this week), latest/recent, unread/starred lists\n"
+    "  - semantic_search: topic, sender name, subject keywords, content questions\n"
+    "  - date_then_semantic_fallback: date_sorted first; semantic only if empty AND no fixed period\n"
+    "• email_limit: integer 5-50\n"
+    "• vector_chunk_limit: integer 40-200 (semantic modes)\n"
+    "• vector_rerank_cap: integer 0-120 (semantic modes)\n"
+    "• attachments_only: boolean\n"
+    "• expand_thread: boolean (user wants full thread/conversation)\n"
+    "• compact_blocks_only: boolean (true for mark read/trash/archive/snooze without reading bodies)\n"
+    "• action_only: boolean — TRUE when the user wants a BULK INBOX ACTION, not a search/summary. "
+    "Examples: mark all read/unread, star all, unstar all, clear inbox unread, "
+    "\"un read all emails\", \"mark everything read\", \"sari emails unread karo\". "
+    "When true: skip email search — the executor targets the whole inbox via filters.\n"
+    "• read_filter: null | true | false\n"
+    "• starred_filter: null | true | false\n"
+    "• time_period_label: short label or null (e.g. today, this_week)\n"
+    "• date_from_utc: ISO-8601 UTC datetime or null (inclusive)\n"
+    "• date_to_utc: ISO-8601 UTC datetime or null (inclusive; null often means until now)\n\n"
+    "Use the current UTC and user-local timestamps in the user message to compute date bounds.\n"
+    "Return JSON only:\n"
+    '{"intent":"...","reason":"...","retrieval":{...}|null}'
+)
 
-    if _is_thread_query(q):
-        # Thread questions should prioritize quality over breadth, then expand to
-        # the full thread after primary retrieval.
-        return {"limit": 8, "chunks": 120, "rerank": 80}
 
-    if _is_broad_query(q):
-        return {"limit": 40, "chunks": 150, "rerank": 80}
+def _parse_iso_datetime(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        s = str(value).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
 
-    return {"limit": 20, "chunks": 120, "rerank": 70}
+
+def _normalize_orchestrator_intent(raw: str) -> str:
+    intent = (raw or "").strip().lower()
+    if intent in ("general", "off_topic", "email_related"):
+        return intent
+    if "off_topic" in intent or "off-topic" in intent:
+        return "off_topic"
+    if "general" in intent:
+        return "general"
+    return "email_related"
+
+
+def _normalize_retrieval_plan(plan: dict | None) -> dict:
+    base = _default_retrieval_plan()
+    if not isinstance(plan, dict):
+        return base
+    mode = str(plan.get("retrieval_mode") or "semantic_search").strip().lower()
+    if mode not in ("date_sorted", "semantic_search", "date_then_semantic_fallback"):
+        if "date" in mode:
+            mode = "date_sorted"
+        elif "semantic" in mode or "vector" in mode:
+            mode = "semantic_search"
+        else:
+            mode = "semantic_search"
+    base["retrieval_mode"] = mode
+    try:
+        base["email_limit"] = max(5, min(50, int(plan.get("email_limit", 20))))
+    except (TypeError, ValueError):
+        pass
+    try:
+        base["vector_chunk_limit"] = max(30, min(200, int(plan.get("vector_chunk_limit", 120))))
+    except (TypeError, ValueError):
+        pass
+    try:
+        base["vector_rerank_cap"] = max(0, min(120, int(plan.get("vector_rerank_cap", 70))))
+    except (TypeError, ValueError):
+        pass
+    for key in ("attachments_only", "expand_thread", "compact_blocks_only", "action_only"):
+        if key in plan:
+            base[key] = bool(plan[key])
+    for key in ("read_filter", "starred_filter"):
+        val = plan.get(key)
+        if val is True or val is False:
+            base[key] = val
+    label = plan.get("time_period_label") or plan.get("period_label")
+    if label:
+        base["time_period_label"] = str(label).strip()
+    base["date_from_utc"] = plan.get("date_from_utc")
+    base["date_to_utc"] = plan.get("date_to_utc")
+    return base
+
+
+def _orchestrate_query(
+    query: str,
+    history: list | None = None,
+    user_tz: str | None = None,
+) -> tuple[str, dict | None]:
+    """LLM decides intent and (for email) how to retrieve messages."""
+    q = (query or "").strip()
+    if not q:
+        return "general", None
+
+    now_utc = datetime.now(timezone.utc)
+    tz = _parse_tz(user_tz)
+    now_local = now_utc.astimezone(tz) if tz else now_utc
+
+    parts = [
+        f"Current UTC: {now_utc.isoformat()}",
+        f"User local time: {now_local.isoformat()}",
+        f"User timezone: {user_tz or 'UTC'}",
+    ]
+    history_block = _format_history_snippet(history)
+    if history_block:
+        parts.append(f"Recent conversation:\n{history_block}")
+    parts.append(f"Latest user message:\n{q}")
+
+    try:
+        parsed = chat_json(
+            _ORCHESTRATOR_SYSTEM_PROMPT,
+            "\n\n".join(parts),
+            temperature=0,
+            max_tokens=400,
+        )
+        intent = _normalize_orchestrator_intent(str(parsed.get("intent", "")))
+        retrieval = None
+        if intent == "email_related":
+            retrieval = _normalize_retrieval_plan(parsed.get("retrieval"))
+        return intent, retrieval
+    except Exception:
+        return "email_related", _default_retrieval_plan()
+
+
+def _fetch_emails_semantic(
+    user_id: str,
+    query: str,
+    mailbox_id: str | None,
+    plan: dict,
+    attachments_only: bool,
+) -> tuple[list[dict], list[dict]]:
+    limit = plan["email_limit"]
+    contents, metas = _fetch_emails_by_vector(
+        user_id,
+        query,
+        mailbox_id=mailbox_id,
+        limit=limit,
+        search_chunk_limit=plan["vector_chunk_limit"],
+        rerank_cap=plan["vector_rerank_cap"],
+        has_attachment_only=attachments_only,
+    )
+    if attachments_only and not contents:
+        contents, metas = _fetch_emails_by_vector(
+            user_id,
+            query,
+            mailbox_id=mailbox_id,
+            limit=limit,
+            search_chunk_limit=plan["vector_chunk_limit"],
+            rerank_cap=plan["vector_rerank_cap"],
+            has_attachment_only=False,
+        )
+    return contents, metas
+
+
+def _fetch_by_date_plan(
+    user_id: str,
+    mailbox_id: str | None,
+    plan: dict,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+) -> tuple[list[dict], list[dict]]:
+    common = dict(
+        read_filter=plan["read_filter"],
+        starred_filter=plan["starred_filter"],
+    )
+    contents, metas = _fetch_emails_by_date(
+        user_id, start_dt, end_dt, mailbox_id, plan["email_limit"],
+        has_attachment_only=plan["attachments_only"], **common,
+    )
+    if plan["attachments_only"] and not contents:
+        contents, metas = _fetch_emails_by_date(
+            user_id, start_dt, end_dt, mailbox_id, plan["email_limit"],
+            has_attachment_only=False, **common,
+        )
+    return contents, metas
+
+
+def retrieve_emails_for_query(
+    user_id: str,
+    query: str,
+    mailbox_id: str | None,
+    plan: dict,
+    tz: ZoneInfo | None,
+) -> tuple[list[dict], list[dict], str | None, dict]:
+    """Execute the LLM retrieval plan against MongoDB + Qdrant."""
+    plan = _normalize_retrieval_plan(plan)
+    start_dt = _parse_iso_datetime(plan.get("date_from_utc"))
+    end_dt = _parse_iso_datetime(plan.get("date_to_utc"))
+    time_label = (plan.get("time_period_label") or "").strip() or None
+    has_fixed_period = bool(time_label or start_dt or end_dt)
+
+    if plan["retrieval_mode"] in ("date_sorted", "date_then_semantic_fallback"):
+        contents, metas = _fetch_by_date_plan(user_id, mailbox_id, plan, start_dt, end_dt)
+        if (
+            not contents
+            and plan["retrieval_mode"] == "date_then_semantic_fallback"
+            and not has_fixed_period
+        ):
+            contents, metas = _fetch_emails_semantic(
+                user_id, query, mailbox_id, plan, plan["attachments_only"]
+            )
+    else:
+        contents, metas = _fetch_emails_semantic(
+            user_id, query, mailbox_id, plan, plan["attachments_only"]
+        )
+
+    if plan["expand_thread"] and contents:
+        contents, metas = _expand_to_primary_thread(
+            user_id=user_id,
+            mailbox_id=mailbox_id,
+            contents=contents,
+            metas=metas,
+            max_emails=30,
+        )
+
+    return contents, metas, time_label, plan
+
+
+def _fetch_emails_by_sender_addrs(
+    user_id: str,
+    addrs: list[str],
+    mailbox_id: str | None,
+    per_sender_limit: int = 15,
+) -> tuple[list[dict], list[dict]]:
+    if not addrs:
+        return [], []
+
+    all_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for addr in addrs:
+        for eid in get_email_ids_by_sender(user_id, addr, mailbox_id)[:per_sender_limit]:
+            if eid and eid not in seen_ids:
+                seen_ids.add(eid)
+                all_ids.append(eid)
+    if not all_ids:
+        return [], []
+
+    content_map = get_emails_content_batch(all_ids, user_id)
+    metas_by_id = {
+        str(m["_id"]): m
+        for m in email_metadata_col().find(
+            {"_id": {"$in": all_ids}, "user_id": user_id, "archived": False, "trashed": False}
+        )
+    }
+    contents, metas = [], []
+    for eid in all_ids:
+        c, m = content_map.get(eid), metas_by_id.get(eid)
+        if c and m:
+            contents.append(c)
+            metas.append(m)
+    return contents, metas
+
+
+def fetch_emails_with_senders(
+    user_id: str,
+    query: str,
+    mailbox_id: str | None,
+    plan: dict,
+    tz: ZoneInfo | None,
+) -> tuple[list[dict], list[dict], str | None, dict]:
+    """Parallel sender-address lookup + orchestrator-planned retrieval."""
+    sender_addrs = _extract_sender_emails(query)
+    plan = plan or _default_retrieval_plan()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sender_f = (
+            pool.submit(_fetch_emails_by_sender_addrs, user_id, sender_addrs, mailbox_id)
+            if sender_addrs else None
+        )
+        retrieve_f = pool.submit(
+            retrieve_emails_for_query, user_id, query, mailbox_id, plan, tz
+        )
+        sender_contents, sender_metas = sender_f.result() if sender_f else ([], [])
+        contents, metas, time_label, final_plan = retrieve_f.result()
+
+    contents, metas = merge_email_lists(sender_contents, sender_metas, contents, metas)
+    return contents, metas, time_label, final_plan
 
 
 # ── Context building ──────────────────────────────────────────────────────────
@@ -408,23 +704,7 @@ def _fetch_emails_by_date(
         eid = str(m["_id"])
         c = content_map.get(eid)
         if not c:
-            # Email is in MongoDB but not yet indexed in Qdrant (e.g. very recent).
-            # Build minimal content from MongoDB metadata so the LLM sees it.
-            date_val = m.get("date")
-            date_str = date_val.isoformat() if isinstance(date_val, datetime) else str(date_val or "")
-            c = {
-                "email_id": eid,
-                "subject": m.get("subject", ""),
-                "from_name": m.get("from_name", ""),
-                "from_email": m.get("from_email", ""),
-                "to": m.get("to", []),
-                "date": date_str,
-                "preview": m.get("preview", ""),
-                "has_attachment": bool(m.get("has_attachment", False)),
-                "priority": m.get("priority", "medium"),
-                "body_chunk": m.get("preview", ""),
-                "attachment_text": "",
-            }
+            c = _content_from_meta(m)
         contents.append(c)
         matched_metas.append(m)
 
@@ -570,387 +850,342 @@ def _expand_to_primary_thread(
         eid = str(m["_id"])
         c = content_map.get(eid)
         if not c:
-            date_val = m.get("date")
-            date_str = date_val.isoformat() if isinstance(date_val, datetime) else str(date_val or "")
-            c = {
-                "email_id": eid,
-                "subject": m.get("subject", ""),
-                "from_name": m.get("from_name", ""),
-                "from_email": m.get("from_email", ""),
-                "to": m.get("to", []),
-                "date": date_str,
-                "preview": m.get("preview", ""),
-                "has_attachment": bool(m.get("has_attachment", False)),
-                "priority": m.get("priority", "medium"),
-                "body_chunk": m.get("preview", ""),
-                "attachment_text": "",
-            }
+            c = _content_from_meta(m)
         thread_contents.append(c)
     return thread_contents, thread_metas
 
 
+# ── General / off-topic responses ─────────────────────────────────────────────
+
+_GENERAL_SYSTEM_PROMPT = (
+    "You are Smart Mail AI — a helpful assistant inside an email workspace.\n"
+    "The user's message is GENERAL (greeting, thanks, or asking what you can do).\n"
+    "Respond warmly and briefly (1-3 sentences).\n"
+    "- For greetings/thanks: be friendly; offer to help with their emails.\n"
+    "- For \"what can you do\": list email tasks (search, summarize, mark read, reply, etc.).\n"
+    "- Do not invent email content or pretend you read their mailbox.\n"
+    "- Respond in the same language the user writes in."
+)
+
+_OFF_TOPIC_SYSTEM_PROMPT = (
+    "You are Smart Mail AI — an email assistant only.\n"
+    "The user's message is OFF-TOPIC (not about their inbox or email work).\n\n"
+    "STRICT RULES — you MUST follow all of these:\n"
+    "1. Show brief empathy or warmth (one short sentence acknowledging their message).\n"
+    "2. Do NOT answer their request, solve their problem, or give advice on the off-topic subject.\n"
+    "3. Do NOT ask follow-up questions about the off-topic topic (e.g. never ask pizza type, "
+    "toppings, delivery address, etc.).\n"
+    "4. Gently explain you are built for email — inbox search, summaries, priorities, replies, actions.\n"
+    "5. Invite them to ask something about their emails instead.\n"
+    "6. Keep the whole reply to 2-4 short sentences maximum.\n"
+    "7. Respond in the same language the user writes in.\n\n"
+    "Example tone (do not copy verbatim): "
+    "\"That sounds nice! I'm only set up to help with your emails though — "
+    "want me to check unread mail or summarize today's inbox?\""
+)
+
+
+def _simple_intent_reply(
+    query: str,
+    history: list | None,
+    user_tz: str | None,
+    system_prompt: str,
+    *,
+    temperature: float,
+    max_tokens: int,
+    history_turns: int = 0,
+) -> dict:
+    messages: list[dict] = [
+        {"role": "system", "content": f"{system_prompt}\n\nCurrent date/time: {_format_now(user_tz)}"}
+    ]
+    messages.extend(history_to_messages(history, history_turns))
+    messages.append({"role": "user", "content": query.strip()})
+    answer = chat_multi(messages, temperature=temperature, max_tokens=max_tokens)
+    return {"answer": answer.strip(), "sources": [], "actions": []}
+
+
+def _answer_off_topic_query(
+    query: str,
+    history: list | None = None,
+    user_tz: str | None = None,
+) -> dict:
+    return _simple_intent_reply(
+        query, history, user_tz, _OFF_TOPIC_SYSTEM_PROMPT, temperature=0.3, max_tokens=220
+    )
+
+
+def _answer_general_query(
+    query: str,
+    history: list | None = None,
+    user_tz: str | None = None,
+) -> dict:
+    return _simple_intent_reply(
+        query, history, user_tz, _GENERAL_SYSTEM_PROMPT,
+        temperature=0.6, max_tokens=1024, history_turns=6,
+    )
+
+
 # ── Main ask function ─────────────────────────────────────────────────────────
 
-def ask(user_id: str, query: str, mailbox_id: str | None = None, history: list | None = None, user_tz: str | None = None) -> dict:
-    tz: ZoneInfo | None = None
-    if user_tz:
-        try:
-            tz = ZoneInfo(user_tz)
-        except (KeyError, Exception):
-            pass
+_ASK_INSTRUCTIONS = (
+    "\nINSTRUCTIONS:\n"
+    "- Answer based ONLY on the email context provided below.\n"
+    "- Always cite specific emails by subject and sender when referencing information.\n"
+    "- For time-based questions, use the email dates and today's date to filter accurately.\n"
+    "- For counting questions (\"how many\"), give exact counts from the data provided.\n"
+    "- For summary/digest questions: do NOT give one-line-per-email. For each email write a "
+    "proper summary with 2-4 lines: main point, key details, action needed (if any), and "
+    "important names/dates/numbers. Use sub-bullets under each email. Organize by topic, "
+    "sender, or date. Use markdown (headers, bullets, bold).\n"
+    "- For action-item questions, list concrete next steps with deadlines if mentioned.\n"
+    "- If an email has attachments, mention the attachment names.\n"
+    "- If you cannot find enough information, say so honestly rather than guessing.\n"
+    "- Be thorough: include relevant details from the emails. Respond in the same language the user is asking in.\n"
+)
 
-    is_fast = _is_fast_action(query)
-    attachment_focus = _is_attachment_query(query)
-    thread_focus = _is_thread_query(query)
-    time_label = ""
+_ASK_ACTION_GUIDE = (
+    "CAPABILITIES — you can take REAL actions on emails. When the user asks you to "
+    "perform any action (mark read, send, reply, forward, delete, archive, etc.), "
+    "you MUST include a JSON action block. Each email in the context has an ID field — "
+    "use that exact ID when targeting a specific email.\n\n"
+    "Action block format:\n"
+    "```actions\n"
+    '[{"type":"<action_type>","email_id":"<from context>","label":"short desc",'
+    '"description":"details","requires_approval":true}]\n'
+    "```\n\n"
+    "ALL ACTION TYPES (use the exact type string):\n\n"
+    "TARGETING (applies to mark_read, mark_unread, trash_email, delete_email, "
+    "archive_email, snooze_email, open_email, forward_email, etc.):\n"
+    "  - email_id:  ONE specific email — use the ID shown in the context.\n"
+    "  - email_ids: [\"id1\",\"id2\",...] — TWO OR MORE specific emails from the context.\n"
+    "  - from_email: ALL emails from this sender address.\n"
+    "  - subject:   ALL emails whose subject matches (case-insensitive substring).\n"
+    "  - keywords:  ALL emails matching keywords in subject or preview.\n"
+    "  - read:      true / false — filter by read state (e.g. only unread ones).\n"
+    "  - date_from, date_to: ISO datetime strings — restrict to a date range.\n"
+    "  - limit:     max number of emails affected (e.g. 'mark the latest 5 as read').\n"
+    "\n"
+    "HOW TO PICK THE RIGHT TARGETING:\n"
+    "  1. User points at emails visible in the context OR referenced in a PREVIOUS\n"
+    "     assistant turn (\"this email\", \"it\", \"that one\", \"ye wala\", \"woh mail\",\n"
+    "     \"the Amazon one\", \"these 3 emails\", \"first email\", \"latest email\"):\n"
+    "     use email_id for one, email_ids for two or more. Previous assistant turns\n"
+    "     include a bracketed `[Emails referenced in this turn: ...]` block — use those\n"
+    "     exact IDs to resolve pronouns. NEVER invent IDs — only use IDs from the\n"
+    "     current EMAIL CONTEXT or a previous referenced-emails block.\n"
+    "  2. User describes a sender (\"all emails from John\", \"John ki emails\"): from_email.\n"
+    "  3. User describes a topic / subject (\"all Amazon emails\", \"newsletters\"): subject or keywords.\n"
+    "  4. User describes a time range (\"today's emails\", \"aaj ki emails\", \"last week\"): date_from + date_to.\n"
+    "  5. User describes read state (\"all unread emails as read\"): use mark_all_read, "
+    "or mark_read with read=false to target only unread ones.\n"
+    "  6. User asks for a count (\"mark the latest 5 as read\"): combine filters with limit.\n"
+    "  7. For EVERY email in the inbox with no other filter: use mark_all_read / mark_all_unread "
+    "(do NOT list IDs).\n"
+    "Combine params when needed — e.g. mark_read with from_email + read=false marks only\n"
+    "unread emails from that sender as read.\n\n"
+    "- read_emails: fetch inbox emails. Extra params: unread_only, limit, folder.\n"
+    "- open_email: open a specific email. Needs email_id.\n"
+    "- open_latest_email: open the most recent email.\n"
+    "- search_emails: search by query. Extra params: query (REQUIRED), limit.\n"
+    "- send_email: send a new email. Required: to, subject, body. Optional: cc, mailbox_id.\n"
+    "- draft_email: prepare a draft (not sent). Params: to, subject, body, cc, mailbox_id.\n"
+    "- draft_reply: AI-generate a reply draft. Needs email_id + instructions.\n"
+    "- send_reply: send a reply. Required: email_id + body (the full reply text, ready to send). "
+    "Optional: subject, cc, mailbox_id. Only omit body and pass instructions if the user "
+    "EXPLICITLY says 'reply automatically' / 'auto-draft and send'.\n"
+    "- reply_all: reply to all. Required: email_id + body (full text). Optional: subject, mailbox_id.\n"
+    "- forward_email: forward an email. Required: email_id + to. Optional: cc, body (message "
+    "above the forwarded content), mailbox_id.\n"
+    "- trash_email: move to trash. Accepts email_id OR from_email/subject/keywords for bulk.\n"
+    "- delete_email: same as trash_email — move to trash (not permanent erase). "
+    "Accepts email_id OR filters for bulk.\n"
+    "- archive_email: archive. Accepts email_id OR filters for bulk.\n"
+    "- mark_read: mark as read. Accepts email_id OR from_email/subject/keywords for bulk.\n"
+    "- mark_unread: mark as unread. Accepts email_id OR filters for bulk.\n"
+    "- mark_all_read: mark ALL inbox emails as read. NO email_id needed. Optional: mailbox_id.\n"
+    "- mark_all_unread: mark ALL inbox emails as unread. NO email_id needed. Optional: mailbox_id.\n"
+    "- star_email: star/favourite one email (email_id) or many (from_email/subject/keywords).\n"
+    "- unstar_email: remove star. Accepts email_id OR filters for bulk.\n"
+    "- mark_all_starred: star ALL inbox emails. NO email_id needed. Optional: mailbox_id.\n"
+    "- mark_all_unstarred: unstar ALL starred inbox emails. NO email_id needed. Optional: mailbox_id.\n"
+    "- snooze_email: snooze. Accepts email_id OR filters for bulk + hours (default 24).\n"
+    "- send_whatsapp: send WhatsApp. Params: to (phone REQUIRED), body (REQUIRED).\n\n"
+    "ACTION RULES:\n"
+    "1. ALWAYS set requires_approval=true — the user must confirm before execution.\n"
+    "2. Be proactive — when the user asks to do something, emit the action block immediately.\n"
+    "3. Pick targeting per the rules above: one ID → email_id, a handful of "
+    "specific emails → email_ids, a whole group → from_email/subject/keywords/date/read filters.\n"
+    "4. Respond in the same language the user speaks.\n"
+    "5. Use send_reply for replies, reply_all for reply-all, send_email for NEW messages.\n"
+    "6. Use trash_email for delete/remove/trash. Use archive_email for archive.\n"
+    "7. For ALL inbox read/unread with no sender filter use mark_all_read / mark_all_unread.\n"
+    "   \"unread all emails\", \"un read all emails\" (space typo), \"mark everything unread\" "
+    "→ mark_all_unread. \"mark all read\" / \"clear unread\" → mark_all_read.\n"
+    "   For ALL inbox star → mark_all_starred (no email_id). For ALL inbox unstar → mark_all_unstarred (no email_id).\n"
+    "   CRITICAL: NEVER list individual email_ids for 'star all' or 'unstar all'. "
+    "The EMAIL CONTEXT only shows a preview — the inbox has far more emails than shown. "
+    "mark_all_starred / mark_all_unstarred will operate on the ENTIRE inbox, not just visible emails.\n"
+    "   NEVER say you cannot star emails — starring IS supported via star_email / mark_all_starred.\n"
+    "8. RECIPIENT RESOLUTION: When the user says a name, look up email from KEY CONTACTS. "
+    "If multiple match, list ALL and ask the user to pick.\n"
+    "9. COMPOSE PREVIEW: For send_email / send_reply / reply_all / forward_email, the JSON "
+    "action MUST carry the complete, ready-to-send content so the user can review BEFORE "
+    "approving. Concretely:\n"
+    "     • to: the resolved recipient email address(es) — never a name placeholder.\n"
+    "     • subject: the actual subject line (for replies, reuse the original subject; "
+    "   the backend adds 'Re:' automatically if missing).\n"
+    "     • body: the full message text the user would send. Plain text, no markdown code\n"
+    "   fences, no 'Here is the draft:' preamble, no explanatory wrapper — ONLY the email body.\n"
+    "     • cc: optional, only if the user asked for a CC.\n"
+    "   Also briefly show From / To / Subject / a one-line summary in your chat reply so the\n"
+    "   user sees what they're approving, but the authoritative content lives in the JSON.\n"
+    "10. If the user's request is ambiguous (\"reply to him\" with no context, no body hint),\n"
+    "    ask ONE clarifying question instead of guessing. Only emit the action once you have\n"
+    "    enough info to produce a sendable draft.\n"
+    "11. If multiple mailboxes exist and the user hasn't picked one, set mailbox_id to the\n"
+    "    most contextually appropriate (e.g. the mailbox that received the original email "
+    "    you're replying to).\n\n"
+    "SCOPE: You are strictly an EMAIL assistant. Gently redirect off-topic questions.\n"
+)
 
-    if is_fast:
-        # Fast actions (mark read/unread, trash, archive, snooze, delete) don't
-        # need full email bodies in the prompt, but the AI still needs IDs so it
-        # can target *specific* emails when the user says things like
-        # "mark these 3 emails as read", "mark today's emails as read", or
-        # "mark the two Amazon emails as read". We provide a compact recent
-        # slice of the inbox — optionally narrowed by detected time range —
-        # and use the compact email block for low token cost.
-        time_label, start_dt, end_dt = _detect_time_range(query, tz)
-        contents, metas = _fetch_emails_by_date(
-            user_id, start_dt, end_dt, mailbox_id,
-            limit=0 if time_label else 25,
+
+def _build_ask_range_note(
+    compact_blocks_only: bool,
+    time_label: str | None,
+    email_count: int,
+    use_compact: bool,
+) -> str:
+    if compact_blocks_only:
+        return ""
+    note = (
+        "\nIMPORTANT: The emails below are always ordered by date, newest first. "
+        "The FIRST email in the list is the user's latest (most recent) email. "
+        "When the user asks for 'latest', 'newest', 'most recent', or 'last email', "
+        "you must use the first email in the list.\n"
+    )
+    if time_label:
+        period = time_label.replace("_", " ")
+        note += (
+            f"\nNote: The user asked about '{period}'. "
+            f"The {email_count} email(s) below are the ONLY ones found in that period. "
+            "NEVER claim emails exist outside this set. "
+            "If this list is empty or the dates shown do not match the period, "
+            "say so honestly — do NOT invent or assume emails exist.\n"
         )
-        # Cap the list so the prompt stays small even if the time range is wide.
-        if len(contents) > 50:
-            contents = contents[:50]
-            metas = metas[:50]
-    else:
-        time_label, start_dt, end_dt = _detect_time_range(query, tz)
-        broad = _is_broad_query(query)
-        want_latest = bool(_LATEST_EMAIL_PATTERN.search(query))
-        budget = _query_context_budget(query)
-
-        if time_label or broad or want_latest:
-            contents, metas = _fetch_emails_by_date(
-                user_id, start_dt, end_dt, mailbox_id,
-                limit=budget["limit"],
-                has_attachment_only=attachment_focus,
-            )
-            if attachment_focus and not contents:
-                # If attachment-only narrowing is too strict for this period, retry without it.
-                contents, metas = _fetch_emails_by_date(
-                    user_id, start_dt, end_dt, mailbox_id,
-                    limit=budget["limit"],
-                    has_attachment_only=False,
-                )
-
-            # Only fall back to vector search when NO specific time range was
-            # requested. If the user asked about "today" / "this week" etc. and
-            # nothing was found, vector search would return emails from completely
-            # different dates — making the LLM give a contradictory answer.
-            if not contents and not time_label and not want_latest:
-                contents, metas = _fetch_emails_by_vector(
-                    user_id, query, mailbox_id,
-                    limit=budget["limit"],
-                    search_chunk_limit=budget["chunks"],
-                    rerank_cap=budget["rerank"],
-                    has_attachment_only=attachment_focus,
-                )
-                if attachment_focus and not contents:
-                    contents, metas = _fetch_emails_by_vector(
-                        user_id, query, mailbox_id,
-                        limit=budget["limit"],
-                        search_chunk_limit=budget["chunks"],
-                        rerank_cap=budget["rerank"],
-                        has_attachment_only=False,
-                    )
-        else:
-            contents, metas = _fetch_emails_by_vector(
-                user_id, query, mailbox_id,
-                limit=budget["limit"],
-                search_chunk_limit=budget["chunks"],
-                rerank_cap=budget["rerank"],
-                has_attachment_only=attachment_focus,
-            )
-            if attachment_focus and not contents:
-                contents, metas = _fetch_emails_by_vector(
-                    user_id, query, mailbox_id,
-                    limit=budget["limit"],
-                    search_chunk_limit=budget["chunks"],
-                    rerank_cap=budget["rerank"],
-                    has_attachment_only=False,
-                )
-
-        if thread_focus:
-            contents, metas = _expand_to_primary_thread(
-                user_id=user_id,
-                mailbox_id=mailbox_id,
-                contents=contents,
-                metas=metas,
-                max_emails=30,
-            )
-
-        if not contents:
-            if time_label:
-                # No emails found in the requested period — return honest answer.
-                period = time_label.replace("_", " ")
-                return {
-                    "answer": f"You have no emails for {period}.",
-                    "sources": [],
-                    "actions": [],
-                }
-            return {
-                "answer": "I couldn't find any relevant emails matching your query.",
-                "sources": [],
-                "actions": [],
-            }
-
-    if contents:
-        FULL_CUTOFF = 35
-        # For fast state-change actions we never need full bodies — the AI only
-        # needs IDs + headers to target specific emails.
-        use_compact = (is_fast or len(contents) > FULL_CUTOFF) and not attachment_focus and not thread_focus
-        context_blocks = []
-        sources = []
-        for i, (c, m) in enumerate(zip(contents, metas)):
-            if use_compact or (len(contents) > FULL_CUTOFF and i >= FULL_CUTOFF):
-                context_blocks.append(_build_email_block_compact(c, m, tz))
-            else:
-                context_blocks.append(_build_email_block_full(c, m, tz))
-            sources.append({
-                "email_id": c.get("email_id", ""),
-                "subject": c.get("subject", ""),
-            })
-        separator = "\n\n" if use_compact else "\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
-        context = separator.join(context_blocks)
-    else:
-        use_compact = False
-        context = "(No email content loaded — use filter params: from_email, subject, keywords, read, date_from, date_to, or limit to target emails.)"
-
-    now = datetime.now(timezone.utc)
-    if tz:
-        now_local = now.astimezone(tz)
-        now_str = now_local.strftime(f"%A, %B %d, %Y %H:%M ({user_tz})")
-    else:
-        now_str = now.strftime("%A, %B %d, %Y %H:%M UTC")
-
-    range_note = ""
-    if not is_fast:
-        range_note += (
-            "\nIMPORTANT: The emails below are always ordered by date, newest first. "
-            "The FIRST email in the list is the user's latest (most recent) email. "
-            "When the user asks for 'latest', 'newest', 'most recent', or 'last email', "
-            "you must use the first email in the list.\n"
+    if use_compact:
+        note += (
+            f"\nThe first {min(FULL_EMAIL_CUTOFF, email_count)} emails below have FULL content; "
+            "use them to answer questions like 'what does this email say' or 'what is he asking'. "
+            "The rest are short previews.\n"
         )
-        if time_label:
-            period = time_label.replace("_", " ")
-            range_note += (
-                f"\nNote: The user asked about '{period}'. "
-                f"The {len(contents)} email(s) below are the ONLY ones found in that period. "
-                "NEVER claim emails exist outside this set. "
-                "If this list is empty or the dates shown do not match the period, "
-                "say so honestly — do NOT invent or assume emails exist.\n"
-            )
-        if use_compact:
-            range_note += (
-                f"\nThe first {min(FULL_CUTOFF, len(contents))} emails below have FULL content; "
-                "use them to answer questions like 'what does this email say' or 'what is he asking'. "
-                "The rest are short previews.\n"
-            )
+    return note
+
+
+def _load_mailbox_context(user_id: str) -> tuple[str, list[dict], list[dict]]:
+    from api.controllers.agent.profile import get_profile
+    from api.controllers.settings.services import get_user_preferences_prompt
 
     mbox_docs = list(mailboxes_col().find({"user_id": user_id}))
     mailbox_info = [
         {"id": str(mb["_id"]), "email": mb["email"], "name": mb["name"]}
         for mb in mbox_docs
     ]
-
-    from api.controllers.agent.profile import get_profile
-    from api.controllers.settings.services import get_user_preferences_prompt
-
     profile = get_profile(user_id)
-    key_contacts = profile.get("key_contacts", [])
     contacts_lookup = [
         {"name": c.get("name", ""), "email": c.get("email", "")}
-        for c in key_contacts
+        for c in profile.get("key_contacts", [])
         if c.get("email")
     ]
-
     user_prefs = get_user_preferences_prompt(user_id)
     prefs_block = f"\n{user_prefs}\n\n" if user_prefs else ""
+    return prefs_block, mailbox_info, contacts_lookup
+
+
+def ask(user_id: str, query: str, mailbox_id: str | None = None, history: list | None = None, user_tz: str | None = None) -> dict:
+    intent, retrieval_plan = _orchestrate_query(query, history, user_tz)
+    if intent == "general":
+        return _answer_general_query(query, history, user_tz)
+    if intent == "off_topic":
+        return _answer_off_topic_query(query, history, user_tz)
+
+    tz = _parse_tz(user_tz)
+    plan = retrieval_plan or _default_retrieval_plan()
+
+    if plan.get("action_only"):
+        contents, metas, time_label = [], [], None
+    else:
+        contents, metas, time_label, plan = fetch_emails_with_senders(
+            user_id, query, mailbox_id, plan, tz
+        )
+
+    action_only = plan.get("action_only", False)
+
+    if not contents and not action_only:
+        period = (time_label or "").replace("_", " ")
+        return {
+            "answer": (
+                f"You have no emails for {period}."
+                if time_label
+                else "I couldn't find any relevant emails matching your query."
+            ),
+            "sources": [],
+            "actions": [],
+        }
+
+    if contents:
+        context, sources, use_compact = build_email_context_blocks(
+            contents,
+            metas,
+            tz,
+            compact_only=plan.get("compact_blocks_only", False),
+            attachment_focus=plan.get("attachments_only", False),
+            thread_focus=plan.get("expand_thread", False),
+        )
+    else:
+        context = (
+            "(No individual emails loaded — the user likely wants a WHOLE-INBOX action. "
+            "Emit mark_all_read, mark_all_unread, mark_all_starred, or mark_all_unstarred "
+            "as appropriate. Do NOT say no emails were found.)"
+        )
+        sources = []
+        use_compact = True
+    prefs_block, mailbox_info, contacts_lookup = _load_mailbox_context(user_id)
+    range_note = _build_ask_range_note(
+        plan.get("compact_blocks_only", False), time_label, len(contents), use_compact
+    )
 
     system_prompt = (
-        "You are an AI email assistant with full access to the user's mailbox. "
-        "Today is " + now_str + ".\n"
-        + range_note
-        + prefs_block +
+        f"You are an AI email assistant with full access to the user's mailbox. "
+        f"Today is {_format_now(user_tz)}.\n"
+        f"{range_note}{prefs_block}"
         f"\nMAILBOXES:\n{json.dumps(mailbox_info, default=str)}\n\n"
         f"KEY CONTACTS (use these to resolve names to email addresses):\n"
         f"{json.dumps(contacts_lookup, default=str)}\n\n"
-        "\nINSTRUCTIONS:\n"
-        "- Answer based ONLY on the email context provided below.\n"
-        "- Always cite specific emails by subject and sender when referencing information.\n"
-        "- For time-based questions, use the email dates and today's date to filter accurately.\n"
-        "- For counting questions (\"how many\"), give exact counts from the data provided.\n"
-        "- For summary/digest questions: do NOT give one-line-per-email. For each email write a "
-        "proper summary with 2-4 lines: main point, key details, action needed (if any), and "
-        "important names/dates/numbers. Use sub-bullets under each email. Organize by topic, "
-        "sender, or date. Use markdown (headers, bullets, bold).\n"
-        "- For action-item questions, list concrete next steps with deadlines if mentioned.\n"
-        "- If an email has attachments, mention the attachment names.\n"
-        "- If you cannot find enough information, say so honestly rather than guessing.\n"
-        "- Be thorough: include relevant details from the emails. Respond in the same language the user is asking in.\n\n"
-        "CAPABILITIES — you can take REAL actions on emails. When the user asks you to "
-        "perform any action (mark read, send, reply, forward, delete, archive, etc.), "
-        "you MUST include a JSON action block. Each email in the context has an ID field — "
-        "use that exact ID when targeting a specific email.\n\n"
-        "Action block format:\n"
-        "```actions\n"
-        '[{"type":"<action_type>","email_id":"<from context>","label":"short desc",'
-        '"description":"details","requires_approval":true}]\n'
-        "```\n\n"
-        "ALL ACTION TYPES (use the exact type string):\n\n"
-        "TARGETING (applies to mark_read, mark_unread, trash_email, delete_email, "
-        "archive_email, snooze_email, open_email, forward_email, etc.):\n"
-        "  - email_id:  ONE specific email — use the ID shown in the context.\n"
-        "  - email_ids: [\"id1\",\"id2\",...] — TWO OR MORE specific emails from the context.\n"
-        "  - from_email: ALL emails from this sender address.\n"
-        "  - subject:   ALL emails whose subject matches (case-insensitive substring).\n"
-        "  - keywords:  ALL emails matching keywords in subject or preview.\n"
-        "  - read:      true / false — filter by read state (e.g. only unread ones).\n"
-        "  - date_from, date_to: ISO datetime strings — restrict to a date range.\n"
-        "  - limit:     max number of emails affected (e.g. 'mark the latest 5 as read').\n"
-        "\n"
-        "HOW TO PICK THE RIGHT TARGETING:\n"
-        "  1. User points at emails visible in the context OR referenced in a PREVIOUS\n"
-        "     assistant turn (\"this email\", \"it\", \"that one\", \"ye wala\", \"woh mail\",\n"
-        "     \"the Amazon one\", \"these 3 emails\", \"first email\", \"latest email\"):\n"
-        "     use email_id for one, email_ids for two or more. Previous assistant turns\n"
-        "     include a bracketed `[Emails referenced in this turn: ...]` block — use those\n"
-        "     exact IDs to resolve pronouns. NEVER invent IDs — only use IDs from the\n"
-        "     current EMAIL CONTEXT or a previous referenced-emails block.\n"
-        "  2. User describes a sender (\"all emails from John\", \"John ki emails\"): from_email.\n"
-        "  3. User describes a topic / subject (\"all Amazon emails\", \"newsletters\"): subject or keywords.\n"
-        "  4. User describes a time range (\"today's emails\", \"aaj ki emails\", \"last week\"): date_from + date_to.\n"
-        "  5. User describes read state (\"all unread emails as read\"): use mark_all_read, "
-        "or mark_read with read=false to target only unread ones.\n"
-        "  6. User asks for a count (\"mark the latest 5 as read\"): combine filters with limit.\n"
-        "  7. For EVERY email in the inbox with no other filter: use mark_all_read / mark_all_unread "
-        "(do NOT list IDs).\n"
-        "Combine params when needed — e.g. mark_read with from_email + read=false marks only\n"
-        "unread emails from that sender as read.\n\n"
-        "- read_emails: fetch inbox emails. Extra params: unread_only, limit, folder.\n"
-        "- open_email: open a specific email. Needs email_id.\n"
-        "- open_latest_email: open the most recent email.\n"
-        "- search_emails: search by query. Extra params: query (REQUIRED), limit.\n"
-        "- send_email: send a new email. Required: to, subject, body. Optional: cc, mailbox_id.\n"
-        "- draft_email: prepare a draft (not sent). Params: to, subject, body, cc, mailbox_id.\n"
-        "- draft_reply: AI-generate a reply draft. Needs email_id + instructions.\n"
-        "- send_reply: send a reply. Required: email_id + body (the full reply text, ready to send). "
-        "Optional: subject, cc, mailbox_id. Only omit body and pass instructions if the user "
-        "EXPLICITLY says 'reply automatically' / 'auto-draft and send'.\n"
-        "- reply_all: reply to all. Required: email_id + body (full text). Optional: subject, mailbox_id.\n"
-        "- forward_email: forward an email. Required: email_id + to. Optional: cc, body (message "
-        "above the forwarded content), mailbox_id.\n"
-        "- trash_email: move to trash. Accepts email_id OR from_email/subject/keywords for bulk.\n"
-        "- delete_email: same as trash_email — move to trash (not permanent erase). "
-        "Accepts email_id OR filters for bulk.\n"
-        "- archive_email: archive. Accepts email_id OR filters for bulk.\n"
-        "- mark_read: mark as read. Accepts email_id OR from_email/subject/keywords for bulk.\n"
-        "- mark_unread: mark as unread. Accepts email_id OR filters for bulk.\n"
-        "- mark_all_read: mark ALL inbox emails as read. NO email_id needed. Optional: mailbox_id.\n"
-        "- mark_all_unread: mark ALL inbox emails as unread. NO email_id needed. Optional: mailbox_id.\n"
-        "- star_email: star/favourite one email (email_id) or many (from_email/subject/keywords).\n"
-        "- unstar_email: remove star. Accepts email_id OR filters for bulk.\n"
-        "- mark_all_starred: star ALL inbox emails. NO email_id needed. Optional: mailbox_id.\n"
-        "- mark_all_unstarred: unstar ALL starred inbox emails. NO email_id needed. Optional: mailbox_id.\n"
-        "- snooze_email: snooze. Accepts email_id OR filters for bulk + hours (default 24).\n"
-        "- send_whatsapp: send WhatsApp. Params: to (phone REQUIRED), body (REQUIRED).\n"
-        "- set_reminder: set reminder. Params: email_id, hours (default 24).\n\n"
-        "ACTION RULES:\n"
-        "1. ALWAYS set requires_approval=true — the user must confirm before execution.\n"
-        "2. Be proactive — when the user asks to do something, emit the action block immediately.\n"
-        "3. Pick targeting per the rules above: one ID → email_id, a handful of "
-        "specific emails → email_ids, a whole group → from_email/subject/keywords/date/read filters.\n"
-        "4. Respond in the same language the user speaks.\n"
-        "5. Use send_reply for replies, reply_all for reply-all, send_email for NEW messages.\n"
-        "6. Use trash_email for delete/remove/trash. Use archive_email for archive.\n"
-        "7. For ALL inbox read/unread with no sender filter use mark_all_read / mark_all_unread.\n"
-        "   For ALL inbox star → mark_all_starred (no email_id). For ALL inbox unstar → mark_all_unstarred (no email_id).\n"
-        "   CRITICAL: NEVER list individual email_ids for 'star all' or 'unstar all'. "
-        "The EMAIL CONTEXT only shows a preview — the inbox has far more emails than shown. "
-        "mark_all_starred / mark_all_unstarred will operate on the ENTIRE inbox, not just visible emails.\n"
-        "   NEVER say you cannot star emails — starring IS supported via star_email / mark_all_starred.\n"
-        "8. RECIPIENT RESOLUTION: When the user says a name, look up email from KEY CONTACTS. "
-        "If multiple match, list ALL and ask the user to pick.\n"
-        "9. COMPOSE PREVIEW: For send_email / send_reply / reply_all / forward_email, the JSON "
-        "action MUST carry the complete, ready-to-send content so the user can review BEFORE "
-        "approving. Concretely:\n"
-        "     • to: the resolved recipient email address(es) — never a name placeholder.\n"
-        "     • subject: the actual subject line (for replies, reuse the original subject; "
-        "   the backend adds 'Re:' automatically if missing).\n"
-        "     • body: the full message text the user would send. Plain text, no markdown code\n"
-        "   fences, no 'Here is the draft:' preamble, no explanatory wrapper — ONLY the email body.\n"
-        "     • cc: optional, only if the user asked for a CC.\n"
-        "   Also briefly show From / To / Subject / a one-line summary in your chat reply so the\n"
-        "   user sees what they're approving, but the authoritative content lives in the JSON.\n"
-        "10. If the user's request is ambiguous (\"reply to him\" with no context, no body hint),\n"
-        "    ask ONE clarifying question instead of guessing. Only emit the action once you have\n"
-        "    enough info to produce a sendable draft.\n"
-        "11. If multiple mailboxes exist and the user hasn't picked one, set mailbox_id to the\n"
-        "    most contextually appropriate (e.g. the mailbox that received the original email "
-        "    you're replying to).\n\n"
-        "SCOPE: You are strictly an EMAIL assistant. Gently redirect off-topic questions.\n\n"
-        f"EMAIL CONTEXT ({len(contents)} emails):\n\n{context}"
+        f"{_ASK_INSTRUCTIONS}\n{_ASK_ACTION_GUIDE}"
+        f"\nEMAIL CONTEXT ({len(contents)} emails):\n\n{context}"
     )
 
     messages = [{"role": "system", "content": system_prompt}]
-
-    if history:
-        for m in history[-8:]:
-            raw_role = (m.get("role") or "user").lower()
-            role = "assistant" if raw_role in ("assistant", "ai", "bot") else "user"
-            content = (m.get("content") or "").strip()
-            # Inject previously-cited email IDs into assistant turns so follow-ups
-            # like "mark it as read" / "delete that email" can be resolved against
-            # the exact emails referenced earlier in the conversation.
-            if role == "assistant":
-                srcs = m.get("sources") or []
-                hint_lines = []
-                for s in srcs:
-                    if not isinstance(s, dict):
-                        continue
-                    eid = s.get("email_id") or s.get("emailId") or ""
-                    subj = s.get("subject") or ""
-                    if eid:
-                        hint_lines.append(f'  - ID: {eid}  Subject: "{subj}"')
-                if hint_lines:
-                    content += (
-                        "\n\n[Emails referenced in this turn — use these exact IDs "
-                        "when the user follows up with pronouns like 'it', 'this', "
-                        "'that', 'these', or 'yeh/woh/ye wala':\n"
-                        + "\n".join(hint_lines)
-                        + "]"
-                    )
-            messages.append({"role": role, "content": content})
-
+    messages.extend(history_to_messages(history, 8, inject_source_hints=True))
     messages.append({"role": "user", "content": query})
 
-    response_text = chat_multi(messages, temperature=0.4, max_tokens=2048 if is_fast else 8192)
-
-    actions = _extract_actions(response_text, mailbox_id=mailbox_id)
-    clean_text = _clean_response(response_text)
-
+    response_text = chat_multi(
+        messages,
+        temperature=0.4,
+        max_tokens=2048 if plan.get("compact_blocks_only") else 8192,
+    )
     return {
-        "answer": clean_text,
+        "answer": _clean_response(response_text),
         "sources": sources,
-        "actions": actions,
+        "actions": _extract_actions(response_text, mailbox_id=mailbox_id),
     }
 
 
 def _extract_image_urls_from_html(html: str) -> list[str]:
     """Extract image src URLs (http/https and data: URIs) from HTML."""
-    import re
     if not html:
         return []
     srcs = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', html, re.I)
-    # Keep data: URIs and external https URLs, skip broken/placeholder ones
     return [s for s in srcs if s.startswith("data:image/") or s.startswith("http")]
 
 
@@ -1067,7 +1302,6 @@ def get_instant_replies(user_id: str, email_id: str) -> list[dict]:
         temperature=0.7,
     )
 
-    import json
     try:
         replies = json.loads(raw)
         for i, r in enumerate(replies):
@@ -1292,7 +1526,7 @@ def build_inbox_filter(query: str, user_tz: str | None = None) -> dict:
         return {"summary": "", "filters": {}}
 
     try:
-        tz = ZoneInfo(user_tz) if user_tz else None
+        tz = _parse_tz(user_tz)
     except Exception:
         tz = None
     now_utc = datetime.now(timezone.utc)

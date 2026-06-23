@@ -11,7 +11,6 @@ from database.db import (
     user_settings_col,
     mailboxes_col,
     email_metadata_col,
-    follow_ups_col,
     refresh_tokens_col,
     email_attachments_col,
     agent_profiles_col,
@@ -63,12 +62,10 @@ def get_stats() -> dict:
     users = users_col()
     mboxes = mailboxes_col()
     emails = email_metadata_col()
-    fups = follow_ups_col()
 
     total_users = users.count_documents({})
     total_mailboxes = mboxes.count_documents({})
     total_emails = emails.count_documents({})
-    total_follow_ups = fups.count_documents({})
 
     signups_today = users.count_documents({"created_at": {"$gte": today_start}})
     signups_week = users.count_documents({"created_at": {"$gte": week_ago}})
@@ -143,14 +140,6 @@ def get_stats() -> dict:
     total_unread = emails.count_documents({"read": False})
     total_starred = emails.count_documents({"starred": True})
 
-    follow_up_statuses: dict[str, int] = {}
-    try:
-        for fu_row in fups.aggregate([{"$group": {"_id": "$status", "count": {"$sum": 1}}}]):
-            k = fu_row.get("_id")
-            follow_up_statuses[str(k) if k is not None else "unknown"] = int(fu_row.get("count", 0))
-    except Exception:
-        pass
-
     feedback_by_category: dict[str, int] = {}
     for cat in ("general", "idea", "bug"):
         feedback_by_category[cat] = feedback_col().count_documents({"category": cat})
@@ -171,7 +160,6 @@ def get_stats() -> dict:
         "users": total_users,
         "mailboxes": total_mailboxes,
         "emails_indexed": total_emails,
-        "follow_ups": total_follow_ups,
         "attachments": total_attachments,
         "agent_profiles": total_agent_profiles,
         "meetings": total_meetings,
@@ -196,7 +184,6 @@ def get_stats() -> dict:
         },
         "users_disabled": users_disabled,
         "users_admin_flag": users_admin_flag,
-        "follow_up_statuses": follow_up_statuses,
         "feedback_by_category": feedback_by_category,
         "meetings_conflicting": meetings_conflicting,
     }
@@ -405,8 +392,6 @@ def get_user_detail(user_id: str) -> dict | None:
             "unread": unread,
         })
 
-    fu_open = follow_ups_col().count_documents({"user_id": uid, "status": {"$ne": "completed"}})
-    fu_total = follow_ups_col().count_documents({"user_id": uid})
     attachment_count = email_attachments_col().count_documents({"user_id": uid})
 
     profile = agent_profiles_col().find_one({"user_id": uid})
@@ -420,8 +405,6 @@ def get_user_detail(user_id: str) -> dict | None:
         "user": _user_summary(doc),
         "settings": settings_out,
         "mailboxes": mailboxes,
-        "follow_ups_open": fu_open,
-        "follow_ups_total": fu_total,
         "attachment_count": attachment_count,
         "has_agent_profile": has_agent_profile,
         "email_stats": {
@@ -460,7 +443,6 @@ def delete_user(user_id: str) -> bool:
         return False
     uid = str(doc["_id"])
     email_metadata_col().delete_many({"user_id": uid})
-    follow_ups_col().delete_many({"user_id": uid})
     mailboxes_col().delete_many({"user_id": uid})
     user_settings_col().delete_many({"user_id": uid})
     email_attachments_col().delete_many({"user_id": uid})

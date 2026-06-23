@@ -194,11 +194,6 @@ FRONTEND_APP_URL = os.getenv("FRONTEND_APP_URL", "http://localhost:3000")
 CHUNK_SIZE_TOKENS = int(os.getenv("CHUNK_SIZE_TOKENS", "512"))
 CHUNK_OVERLAP_TOKENS = int(os.getenv("CHUNK_OVERLAP_TOKENS", "50"))
 
-# ---------------------------------------------------------------------------
-# OpenAI TTS / STT
-# ---------------------------------------------------------------------------
-OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "tts-1")
-OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "nova")
 
 # ---------------------------------------------------------------------------
 # Twilio (optional — for WhatsApp agent actions)

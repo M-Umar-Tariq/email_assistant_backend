@@ -152,7 +152,7 @@ def _llm_analyse(meta_stats: dict, sample_emails: list[dict]) -> dict:
         '"topics_and_interests":["..."],'
         '"work_patterns":{"peak_hours":"...","communication_style":"...","priorities":"..."},'
         '"personality_traits":["..."],'
-        '"response_preferences":{"urgency_handling":"...","delegation_style":"...","follow_up_pattern":"..."}}\n\n'
+        '"response_preferences":{"urgency_handling":"...","delegation_style":"..."}}\n\n'
         "Return ONLY valid JSON."
     )
 
@@ -211,7 +211,6 @@ def _empty_profile_data() -> dict:
         "response_preferences": {
             "urgency_handling": "Not enough data",
             "delegation_style": "Not enough data",
-            "follow_up_pattern": "Not enough data",
         },
     }
 

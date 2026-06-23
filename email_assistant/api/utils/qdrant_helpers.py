@@ -69,7 +69,6 @@ def get_emails_content_batch(email_ids: list[str], user_id: str) -> dict:
 def scroll_all_chunk0(
     user_id: str,
     mailbox_id: str | None = None,
-    category: str | None = None,
     priority: str | None = None,
 ) -> list[dict]:
     """Scroll all chunk_index=0 records for a user. Returns list of content dicts."""
@@ -80,8 +79,6 @@ def scroll_all_chunk0(
     ]
     if mailbox_id:
         must_filters.append(FieldCondition(key="mailbox_id", match=MatchValue(value=mailbox_id)))
-    if category:
-        must_filters.append(FieldCondition(key="category", match=MatchValue(value=category)))
     if priority:
         must_filters.append(FieldCondition(key="priority", match=MatchValue(value=priority)))
 
@@ -547,7 +544,6 @@ def _payload_to_content(payload: dict) -> dict:
         "preview": payload.get("preview", ""),
         "has_attachment": payload.get("has_attachment", False),
         "priority": payload.get("priority", "medium"),
-        "category": payload.get("category") or None,
         "body_chunk": payload.get("body_chunk", ""),
         "body_html": payload.get("body_html", ""),
         "total_chunks": payload.get("total_chunks", 0),

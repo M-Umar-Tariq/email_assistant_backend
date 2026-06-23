@@ -1,4 +1,4 @@
-"""AI-powered email classification: priority, category, custom labels & meeting extraction."""
+"""AI-powered email classification: priority, custom labels & meeting extraction."""
 
 from __future__ import annotations
 
@@ -107,10 +107,10 @@ def classify_emails_batch(
     emails: list[dict],
     user_id: str = "",
 ) -> list[dict]:
-    """Classify a batch of emails using LLM. Returns list of {priority, category} dicts.
+    """Classify a batch of emails using LLM. Returns list of {priority} dicts.
 
     Each input dict should have: subject, from_name, from_email, preview.
-    Returns same-length list with: {"priority": "high"|"medium"|"low", "category": str|None}
+    Returns same-length list with: {"priority": "high"|"medium"|"low"}
     """
     if not emails:
         return []
@@ -145,33 +145,22 @@ def _classify_batch(batch: list[dict], user_prefs_hint: str = "") -> list[dict]:
     )
 
     system_prompt = (
-        "You are an email priority + category classifier.\n"
-        "For each email, assign exactly one priority and one category (or null category).\n\n"
+        "You are an email priority classifier.\n"
+        "For each email, assign exactly one priority.\n\n"
         "Priority scale:\n"
         "- high: urgent actions, hard deadlines, security/legal/financial risk, executive/client-critical items.\n"
         "- medium: standard work communication, project updates, routine requests.\n"
         "- low: newsletters, broad promotions, social notifications, low-urgency bulk messages.\n\n"
-        "Category options (must be one of):\n"
-        "- important\n"
-        "- updates\n"
-        "- promotions\n"
-        "- social\n"
-        "- newsletters\n"
-        "- finance\n"
-        "- null (if none clearly fits)\n\n"
         "Classification guidelines:\n"
         "- Prefer precision over over-classification.\n"
         "- Use sender + subject + preview jointly.\n"
-        "- Promotional/marketing language usually maps to promotions or newsletters.\n"
-        "- Billing/invoices/payments/cost alerts usually map to finance.\n"
-        "- If signals conflict, prioritize direct urgency/actionability for priority.\n"
-        "- Never output categories outside the allowed set.\n\n"
+        "- If signals conflict, prioritize direct urgency/actionability.\n\n"
         + user_prefs_hint +
         "Output format (STRICT):\n"
         "- Return ONLY raw JSON.\n"
         "- Top-level value: array with exactly the same number of elements as input emails, in order.\n"
         "- Each element is an object with keys:\n"
-        '  {"priority": "high|medium|low", "category": "important|updates|promotions|social|newsletters|finance|null"}\n'
+        '  {"priority": "high|medium|low"}\n'
         "- No markdown, no explanation, no extra keys."
     )
 
@@ -190,14 +179,13 @@ def _classify_batch(batch: list[dict], user_prefs_hint: str = "") -> list[dict]:
             return [
                 {
                     "priority": item.get("priority", "medium") if item.get("priority") in ("high", "medium", "low") else "medium",
-                    "category": item.get("category") if item.get("category") in ("important", "updates", "promotions", "social", "newsletters", "finance") else None,
                 }
                 for item in parsed
             ]
     except Exception as exc:
         logger.warning("AI classify failed: %s", exc)
 
-    return [{"priority": "medium", "category": None}] * len(batch)
+    return [{"priority": "medium"}] * len(batch)
 
 
 # ── Meeting / calendar extraction from email ──────────────────────────────────

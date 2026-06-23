@@ -18,7 +18,6 @@ class EmailMetadata(models.Model):
     labels = models.JSONField(default=list)
     has_attachment = models.BooleanField(default=False)
     priority = models.CharField(max_length=32, default="medium")
-    category = models.CharField(max_length=128, null=True, blank=True)
     ai_summary = models.TextField(null=True, blank=True)
     sentiment_score = models.FloatField(null=True, blank=True)
     snoozed_until = models.DateTimeField(null=True, blank=True)

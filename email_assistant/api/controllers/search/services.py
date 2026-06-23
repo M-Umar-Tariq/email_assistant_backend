@@ -70,7 +70,6 @@ def search_emails(
             "read": meta.get("read", False) if meta else False,
             "starred": meta.get("starred", False) if meta else False,
             "priority": payload.get("priority", "medium"),
-            "category": payload.get("category") or None,
             "thread_count": thread_count,
             "relevance_score": item["relevance_score"],
         })
