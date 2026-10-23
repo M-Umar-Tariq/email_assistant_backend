@@ -1,431 +1,227 @@
-"""AI-powered email classification: priority, custom labels & meeting extraction."""
+"""LLM-based email enrichment: priority, user-defined labels and meeting detection.
 
-from __future__ import annotations
+Every function takes a list of email dicts (subject, from_name, from_email, preview, ...)
+and returns a list of the same length. LLM failures degrade to neutral defaults.
+"""
 
-import json
 import logging
 import re
 from datetime import datetime, timezone
 
-from api.utils.llm import chat
+from api.utils.llm import chat, parse_json_value
 
 logger = logging.getLogger(__name__)
 
-
-# ── Custom user-label assignment ──────────────────────────────────────────────
-
-def assign_labels_batch(
-    emails: list[dict],
-    label_rules: list[dict],
-) -> list[list[str]]:
-    """Assign user-defined labels to a batch of emails.
-
-    label_rules: [{"name": "Priority", "instruction": "urgent stuff"}, ...]
-    emails: [{"subject": ..., "from_name": ..., "from_email": ..., "preview": ...}, ...]
-    Returns: same-length list of lists of matching label names per email.
-    """
-    if not emails or not label_rules:
-        return [[] for _ in emails]
-
-    label_names = [r["name"] for r in label_rules if r.get("name")]
-    if not label_names:
-        return [[] for _ in emails]
-
-    batch_size = 15
-    results: list[list[str]] = []
-    for i in range(0, len(emails), batch_size):
-        batch = emails[i : i + batch_size]
-        results.extend(_assign_labels_batch(batch, label_rules, label_names))
-    return results
+BATCH_SIZE = 15
+PRIORITIES = ("high", "medium", "low")
 
 
-def _assign_labels_batch(
-    batch: list[dict],
-    label_rules: list[dict],
-    label_names: list[str],
-) -> list[list[str]]:
-    rules_text = "\n".join(
-        f'  - "{r["name"]}": {r.get("instruction", "")}' for r in label_rules if r.get("name")
-    )
-    items_text = "\n".join(
-        f"[{idx}] From: {e.get('from_name', '')} <{e.get('from_email', '')}> | "
-        f"Subject: {e.get('subject', '')} | Preview: {e.get('preview', '')[:150]}"
-        for idx, e in enumerate(batch)
+def _email_line(index: int, email: dict) -> str:
+    return (
+        f"[{index}] From: {email.get('from_name', '')} <{email.get('from_email', '')}> | "
+        f"Subject: {email.get('subject', '')} | Preview: {(email.get('preview') or '')[:150]}"
     )
 
-    system_prompt = (
-        "You are an email labeling assistant.\n"
-        "Goal: apply ONLY the user-defined labels listed below to each email.\n\n"
-        "Available labels (name -> instruction):\n"
-        f"{rules_text}\n\n"
-        "Decision rules:\n"
-        "- Read subject + sender + preview together before deciding.\n"
-        "- A label should be applied only when the email clearly matches that label's instruction.\n"
-        "- Do NOT infer weak matches from vague wording.\n"
-        "- It is valid to assign multiple labels to one email when each has clear evidence.\n"
-        "- If no label clearly fits, return an empty array for that email.\n"
-        "- Use label names EXACTLY as provided (case-sensitive, no synonyms, no new labels).\n"
-        "- Remove duplicates inside each email's label list.\n\n"
-        "Output format (STRICT):\n"
-        "- Return ONLY raw JSON.\n"
-        "- Top-level value: array with exactly "
-        f"{len(batch)} elements (same order as input emails).\n"
-        "- Each element: array of strings (label names).\n"
-        "- No markdown, no prose, no comments, no trailing text."
-    )
 
+def _llm_list(system_prompt: str, user_message: str, expected_length: int) -> list | None:
+    """Ask the LLM for a JSON array of `expected_length` items; None on any failure."""
     try:
-        raw = chat(
-            system_prompt=system_prompt,
-            user_message=f"Label these {len(batch)} emails:\n\n{items_text}",
-            temperature=0.1,
-        )
-        cleaned = raw.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, list):
-            valid_set = set(label_names)
-            out: list[list[str]] = []
-            for idx in range(len(batch)):
-                if idx < len(parsed):
-                    item = parsed[idx]
-                    out.append(
-                        [lbl for lbl in (item if isinstance(item, list) else []) if lbl in valid_set]
-                    )
-                else:
-                    out.append([])
-            return out
+        parsed = parse_json_value(chat(system_prompt, user_message, temperature=0.1))
     except Exception as exc:
-        logger.warning("AI label assignment failed: %s", exc)
-
-    return [[] for _ in batch]
-
-
-def classify_emails_batch(
-    emails: list[dict],
-    user_id: str = "",
-) -> list[dict]:
-    """Classify a batch of emails using LLM. Returns list of {priority} dicts.
-
-    Each input dict should have: subject, from_name, from_email, preview.
-    Returns same-length list with: {"priority": "high"|"medium"|"low"}
-    """
-    if not emails:
-        return []
-
-    user_prefs_hint = ""
-    if user_id:
-        try:
-            from api.controllers.settings.services import get_user_preferences_prompt
-            prefs = get_user_preferences_prompt(user_id)
-            if prefs:
-                user_prefs_hint = prefs + "\nUse these preferences to improve prioritisation.\n\n"
-        except Exception:
-            pass
-
-    batch_size = 15
-    results = []
-
-    for i in range(0, len(emails), batch_size):
-        batch = emails[i : i + batch_size]
-        batch_results = _classify_batch(batch, user_prefs_hint)
-        results.extend(batch_results)
-
-    return results
-
-
-def _classify_batch(batch: list[dict], user_prefs_hint: str = "") -> list[dict]:
-    """Classify a single batch (max ~15 emails) via one LLM call."""
-    items_text = "\n".join(
-        f"[{idx}] From: {e.get('from_name', '')} <{e.get('from_email', '')}> | "
-        f"Subject: {e.get('subject', '')} | Preview: {e.get('preview', '')[:150]}"
-        for idx, e in enumerate(batch)
-    )
-
-    system_prompt = (
-        "You are an email priority classifier.\n"
-        "For each email, assign exactly one priority.\n\n"
-        "Priority scale:\n"
-        "- high: urgent actions, hard deadlines, security/legal/financial risk, executive/client-critical items.\n"
-        "- medium: standard work communication, project updates, routine requests.\n"
-        "- low: newsletters, broad promotions, social notifications, low-urgency bulk messages.\n\n"
-        "Classification guidelines:\n"
-        "- Prefer precision over over-classification.\n"
-        "- Use sender + subject + preview jointly.\n"
-        "- If signals conflict, prioritize direct urgency/actionability.\n\n"
-        + user_prefs_hint +
-        "Output format (STRICT):\n"
-        "- Return ONLY raw JSON.\n"
-        "- Top-level value: array with exactly the same number of elements as input emails, in order.\n"
-        "- Each element is an object with keys:\n"
-        '  {"priority": "high|medium|low"}\n'
-        "- No markdown, no explanation, no extra keys."
-    )
-
-    try:
-        raw = chat(
-            system_prompt=system_prompt,
-            user_message=f"Classify these {len(batch)} emails:\n\n{items_text}",
-            temperature=0.1,
-        )
-        cleaned = raw.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, list) and len(parsed) == len(batch):
-            return [
-                {
-                    "priority": item.get("priority", "medium") if item.get("priority") in ("high", "medium", "low") else "medium",
-                }
-                for item in parsed
-            ]
-    except Exception as exc:
-        logger.warning("AI classify failed: %s", exc)
-
-    return [{"priority": "medium"}] * len(batch)
-
-
-# ── Meeting / calendar extraction from email ──────────────────────────────────
-
-_ICS_BLOCK = re.compile(
-    r"BEGIN:VEVENT\s*(.+?)END:VEVENT",
-    re.IGNORECASE | re.DOTALL,
-)
-_DTSTART = re.compile(r"^DTSTART[^:]*:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
-_DTEND = re.compile(r"^DTEND[^:]*:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
-_SUMMARY = re.compile(r"^SUMMARY[^:]*:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
-_LOCATION = re.compile(r"^LOCATION[^:]*:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
-_ATTENDEE = re.compile(r"^ATTENDEE[^:]*:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
-
-
-def _unfold_ics_line(line: str) -> str:
-    return line.replace("\r\n ", "").replace("\n ", "").strip()
-
-
-def _parse_ics_datetime_value(raw: str) -> datetime | None:
-    """Parse ICS date-time (basic forms). Returns UTC-aware datetime or None."""
-    if not raw:
+        logger.warning("LLM classification call failed: %s", exc)
         return None
-    raw = raw.strip()
-    if raw.startswith(";"):
-        return None
-    # TZID=America/New_York:20260407T130000
-    if ":" in raw and not re.match(r"^\d", raw):
-        raw = raw.split(":", 1)[-1].strip()
-    raw = raw.rstrip("\r\n")
-    if raw.endswith("Z"):
-        core = raw[:-1]
-        digits = core.replace("T", "").replace("-", "")[:14]
-        try:
-            if len(digits) >= 14:
-                return datetime.strptime(digits[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-            if len(digits) >= 8:
-                return datetime.strptime(digits[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            return None
-        return None
-    if "T" in raw:
-        digits = raw.replace("T", "").replace("-", "")[:14]
-        try:
-            if len(digits) >= 14:
-                return datetime.strptime(digits[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-            if len(digits) >= 8:
-                return datetime.strptime(digits[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            return None
-    if len(raw) >= 8 and raw[:8].isdigit():
-        try:
-            return datetime.strptime(raw[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            pass
+    if isinstance(parsed, list) and len(parsed) == expected_length:
+        return parsed
     return None
 
 
-def parse_ics_calendar_blocks(text: str) -> list[dict]:
-    """
-    Extract VEVENTs from raw iCalendar text. Each dict: title, start, end, location, attendees.
-    Datetimes are timezone-aware UTC where possible.
-    """
+def _in_batches(items: list, fn) -> list:
+    results: list = []
+    for start in range(0, len(items), BATCH_SIZE):
+        results.extend(fn(items[start:start + BATCH_SIZE]))
+    return results
+
+
+# ── Labels ───────────────────────────────────────────────────────────────────
+
+def assign_labels_batch(emails: list[dict], label_rules: list[dict]) -> list[list[str]]:
+    """Return, per email, the user-defined label names that clearly apply."""
+    rules = [r for r in label_rules if r.get("name")]
+    if not emails or not rules:
+        return [[] for _ in emails]
+    valid_names = {r["name"] for r in rules}
+    rules_text = "\n".join(f'  - "{r["name"]}": {r.get("instruction", "")}' for r in rules)
+
+    def label_batch(batch: list[dict]) -> list[list[str]]:
+        system_prompt = (
+            "You are an email labeling assistant. Apply ONLY these user-defined labels:\n"
+            f"{rules_text}\n\n"
+            "Apply a label only when the email clearly matches its instruction. "
+            "Multiple labels are allowed; no label is fine. Use label names exactly as given.\n"
+            f"Return ONLY a JSON array with exactly {len(batch)} elements (same order as input); "
+            "each element is an array of label names."
+        )
+        items = "\n".join(_email_line(i, e) for i, e in enumerate(batch))
+        parsed = _llm_list(system_prompt, f"Label these {len(batch)} emails:\n\n{items}", len(batch))
+        if parsed is None:
+            return [[] for _ in batch]
+        return [
+            sorted({name for name in item if name in valid_names}) if isinstance(item, list) else []
+            for item in parsed
+        ]
+
+    return _in_batches(emails, label_batch)
+
+
+# ── Priority ─────────────────────────────────────────────────────────────────
+
+def classify_emails_batch(emails: list[dict], user_id: str = "") -> list[str]:
+    """Return one of high / medium / low for each email."""
+    if not emails:
+        return []
+    prefs_hint = ""
+    if user_id:
+        from api.controllers.settings.services import get_user_preferences_prompt
+        prefs = get_user_preferences_prompt(user_id)
+        if prefs:
+            prefs_hint = f"{prefs}\nUse these preferences to improve prioritisation.\n\n"
+
+    def classify_batch(batch: list[dict]) -> list[str]:
+        system_prompt = (
+            "You are an email priority classifier. Assign exactly one priority per email:\n"
+            "- high: urgent actions, hard deadlines, security/legal/financial risk, client-critical items.\n"
+            "- medium: standard work communication, project updates, routine requests.\n"
+            "- low: newsletters, promotions, social notifications, bulk messages.\n\n"
+            f"{prefs_hint}"
+            f"Return ONLY a JSON array with exactly {len(batch)} elements, in order, "
+            'each an object {"priority": "high|medium|low"}.'
+        )
+        items = "\n".join(_email_line(i, e) for i, e in enumerate(batch))
+        parsed = _llm_list(system_prompt, f"Classify these {len(batch)} emails:\n\n{items}", len(batch))
+        if parsed is None:
+            return ["medium"] * len(batch)
+        return [
+            item.get("priority") if isinstance(item, dict) and item.get("priority") in PRIORITIES else "medium"
+            for item in parsed
+        ]
+
+    return _in_batches(emails, classify_batch)
+
+
+# ── Meetings ─────────────────────────────────────────────────────────────────
+
+_VEVENT = re.compile(r"BEGIN:VEVENT(.+?)END:VEVENT", re.IGNORECASE | re.DOTALL)
+
+
+def _ics_field(block: str, name: str) -> str | None:
+    match = re.search(rf"^{name}[^:\r\n]*:\s*([^\r\n]+)", block, re.IGNORECASE | re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def _parse_ics_datetime(raw: str | None) -> datetime | None:
+    """Parse the basic ICS forms (20260407T130000Z, 20260407T130000, 20260407) as UTC."""
+    if not raw:
+        return None
+    digits = re.sub(r"[^0-9T]", "", raw).replace("T", "")
+    for fmt, length in (("%Y%m%d%H%M%S", 14), ("%Y%m%d", 8)):
+        if len(digits) >= length:
+            try:
+                return datetime.strptime(digits[:length], fmt).replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+    return None
+
+
+def parse_ics_events(text: str) -> list[dict]:
+    """Extract VEVENTs from raw iCalendar text."""
     if not text or "BEGIN:VEVENT" not in text.upper():
         return []
-    out: list[dict] = []
-    for m in _ICS_BLOCK.finditer(text):
-        block = m.group(1)
-        ds = _DTSTART.search(block)
-        de = _DTEND.search(block)
-        if not ds or not de:
+    unfolded = re.sub(r"\r?\n[ \t]", "", text)
+    events = []
+    for match in _VEVENT.finditer(unfolded):
+        block = match.group(1)
+        start = _parse_ics_datetime(_ics_field(block, "DTSTART"))
+        end = _parse_ics_datetime(_ics_field(block, "DTEND"))
+        if not start or not end or end <= start:
             continue
-        start = _parse_ics_datetime_value(_unfold_ics_line(ds.group(1)))
-        end = _parse_ics_datetime_value(_unfold_ics_line(de.group(1)))
-        if not start or not end:
-            continue
-        sm = _SUMMARY.search(block)
-        title = _unfold_ics_line(sm.group(1)) if sm else "Meeting"
-        title = title.replace("\\,", ",")
-        loc_m = _LOCATION.search(block)
-        location = _unfold_ics_line(loc_m.group(1)).replace("\\,", ",") if loc_m else None
-        attendees = []
-        for am in _ATTENDEE.finditer(block):
-            line = _unfold_ics_line(am.group(1))
-            if "mailto:" in line.lower():
-                attendees.append(line.lower().split("mailto:", 1)[-1].strip())
-            elif "@" in line:
-                attendees.append(line.strip())
-        out.append({
-            "title": title[:500],
+        attendees = [
+            line.lower().split("mailto:", 1)[-1].strip()
+            for line in re.findall(r"^ATTENDEE[^:\r\n]*:\s*([^\r\n]+)", block, re.IGNORECASE | re.MULTILINE)
+            if "@" in line
+        ]
+        events.append({
+            "title": (_ics_field(block, "SUMMARY") or "Meeting").replace("\\,", ",")[:500],
             "start": start,
             "end": end,
-            "location": location,
+            "location": (_ics_field(block, "LOCATION") or "").replace("\\,", ",") or None,
             "attendees": attendees,
         })
-    return out
+    return events
 
 
-def extract_calendar_snippet_from_text(body: str, html: str = "") -> str:
-    """Return first VCALENDAR block found in body or html, if any."""
-    for blob in (body or "", html or ""):
-        if "BEGIN:VCALENDAR" in blob.upper():
-            start = blob.upper().find("BEGIN:VCALENDAR")
-            end = blob.upper().find("END:VCALENDAR")
-            if end != -1:
-                return blob[start : end + len("END:VCALENDAR")]
-    return ""
+def _normalize_meeting(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        start = datetime.fromisoformat(str(raw.get("start")).replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(raw.get("end")).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+    end = end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+    if end <= start:
+        return None
+    attendees = raw.get("attendees") or []
+    if isinstance(attendees, str):
+        attendees = [attendees]
+    return {
+        "title": str(raw.get("title") or "Meeting").strip()[:500],
+        "start": start,
+        "end": end,
+        "location": raw.get("location") or None,
+        "attendees": [str(a).strip() for a in attendees if a][:50] if isinstance(attendees, list) else [],
+    }
 
 
 def extract_meetings_batch(emails: list[dict]) -> list[dict | None]:
-    """
-    Detect at most one primary meeting per email. Returns same-length list of:
-    None, or {"title", "start" (datetime UTC), "end" (datetime UTC), "location", "attendees"}.
+    """Detect at most one meeting per email. Calendar (.ics) data wins over the LLM.
 
-    Each input dict: email_id, subject, from_name, from_email, preview, body (optional),
-    body_html (optional), ics_extra (optional raw calendar string).
+    Each email dict may contain: subject, from_name, from_email, preview, body,
+    calendar_text (raw iCalendar from attachments) and email_date (ISO string).
     """
     if not emails:
         return []
 
-    batch_size = 15
-    results: list[dict | None] = []
+    def extract_batch(batch: list[dict]) -> list[dict | None]:
+        results: list[dict | None] = []
+        needs_llm: list[int] = []
+        for index, email in enumerate(batch):
+            events = parse_ics_events((email.get("calendar_text") or "") + "\n" + (email.get("body") or ""))
+            results.append(events[0] if events else None)
+            if not events:
+                needs_llm.append(index)
+        if not needs_llm:
+            return results
 
-    for i in range(0, len(emails), batch_size):
-        batch = emails[i : i + batch_size]
-        results.extend(_extract_meetings_subbatch(batch))
-    return results
-
-
-def _normalize_meeting_dict(raw: dict | None) -> dict | None:
-    if not raw or not isinstance(raw, dict):
-        return None
-    title = (raw.get("title") or "Meeting").strip()[:500]
-    start_s = raw.get("start") or raw.get("start_time")
-    end_s = raw.get("end") or raw.get("end_time")
-    if not start_s or not end_s:
-        return None
-    try:
-        start_s = str(start_s).replace("Z", "+00:00")
-        end_s = str(end_s).replace("Z", "+00:00")
-        start = datetime.fromisoformat(start_s)
-        end = datetime.fromisoformat(end_s)
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return None
-    if end <= start:
-        return None
-    loc = raw.get("location")
-    att = raw.get("attendees") or []
-    if isinstance(att, str):
-        att = [att]
-    if not isinstance(att, list):
-        att = []
-    att = [str(a).strip() for a in att if a][:50]
-    return {"title": title, "start": start, "end": end, "location": loc if loc else None, "attendees": att}
-
-
-def _extract_meetings_subbatch(batch: list[dict]) -> list[dict | None]:
-    """One LLM call for up to 15 emails; ICS in body takes precedence per email."""
-    out: list[dict | None] = []
-    ics_first: list[dict | None] = []
-    need_llm_indices: list[int] = []
-    need_llm_items: list[dict] = []
-
-    for idx, e in enumerate(batch):
-        merged = ""
-        if e.get("ics_extra"):
-            merged += e["ics_extra"]
-        merged += extract_calendar_snippet_from_text(e.get("body") or "", e.get("body_html") or "")
-        parsed = parse_ics_calendar_blocks(merged) if merged else []
-        if parsed:
-            ev = parsed[0]
-            ics_first.append(
-                {
-                    "title": ev["title"],
-                    "start": ev["start"],
-                    "end": ev["end"],
-                    "location": ev.get("location"),
-                    "attendees": ev.get("attendees") or [],
-                }
-            )
-        else:
-            ics_first.append(None)
-            need_llm_indices.append(idx)
-            need_llm_items.append(e)
-
-    llm_results_map: dict[int, dict | None] = {}
-    if need_llm_items:
-        items_text = "\n".join(
-            f"[{j}] Email date (received): {it.get('email_date', '')}\n"
-            f"    From: {it.get('from_name', '')} <{it.get('from_email', '')}>\n"
-            f"    Subject: {it.get('subject', '')}\n"
-            f"    Preview: {(it.get('preview') or '')[:400]}\n"
-            f"    Body excerpt: {(it.get('body') or '')[:1200]}"
-            for j, it in enumerate(need_llm_items)
+        items = "\n".join(
+            f"[{j}] Email date: {batch[i].get('email_date', '')}\n"
+            f"    From: {batch[i].get('from_name', '')} <{batch[i].get('from_email', '')}>\n"
+            f"    Subject: {batch[i].get('subject', '')}\n"
+            f"    Body excerpt: {(batch[i].get('body') or batch[i].get('preview') or '')[:1200]}"
+            for j, i in enumerate(needs_llm)
         )
         system_prompt = (
-            "You extract real scheduled meetings/calls/events from email text.\n"
-            "Return one meeting object per email only when scheduling evidence is concrete.\n\n"
-            "When to return null:\n"
-            "- No clear meeting intent.\n"
-            "- Missing start/end and no reliable way to infer duration.\n"
-            "- Purely tentative chatter without a concrete slot.\n\n"
-            "Extraction rules:\n"
-            "- If email uses relative time (e.g., 'tomorrow 3pm'), resolve using the provided 'Email date'.\n"
-            "- Always output timezone-aware ISO 8601 for start/end.\n"
-            "- If duration is explicit (e.g., '30 minutes'), infer end from start.\n"
-            "- Keep title short and specific.\n"
-            "- Extract attendees only when clear email addresses exist.\n"
-            "- If multiple options are listed, choose the primary/proposed slot.\n\n"
-            "Output format (STRICT):\n"
-            "- Return ONLY raw JSON.\n"
-            "- Top-level value: array of exactly "
-            f"{len(need_llm_items)} elements, in order.\n"
-            "- Each element is either null or:\n"
-            '  {"title": string, "start": ISO8601-with-timezone, "end": ISO8601-with-timezone, "location": string|null, "attendees": string[]}\n'
-            "- No markdown, no explanation, no extra keys."
+            "You extract concretely scheduled meetings/calls/events from emails.\n"
+            "Return null for an email unless it has a clear meeting with a specific time.\n"
+            "Resolve relative times ('tomorrow 3pm') using the email date. Output timezone-aware "
+            "ISO 8601 start/end; infer end from an explicit duration, otherwise assume 30 minutes.\n"
+            f"Return ONLY a JSON array of exactly {len(needs_llm)} elements, in order; each null or "
+            '{"title": str, "start": iso, "end": iso, "location": str|null, "attendees": [email]}.'
         )
-        try:
-            raw = chat(
-                system_prompt=system_prompt,
-                user_message=f"Extract meetings from these {len(need_llm_items)} emails:\n\n{items_text}",
-                temperature=0.1,
-            )
-            cleaned = raw.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list) and len(parsed) == len(need_llm_items):
-                for j, item in enumerate(parsed):
-                    llm_results_map[need_llm_indices[j]] = _normalize_meeting_dict(item) if item else None
-        except Exception as exc:
-            logger.warning("AI meeting extraction failed: %s", exc)
+        parsed = _llm_list(system_prompt, f"Extract meetings from these emails:\n\n{items}", len(needs_llm))
+        if parsed is not None:
+            for j, index in enumerate(needs_llm):
+                results[index] = _normalize_meeting(parsed[j])
+        return results
 
-    for idx in range(len(batch)):
-        if ics_first[idx] is not None:
-            out.append(ics_first[idx])
-        else:
-            out.append(llm_results_map.get(idx))
-    return out
+    return _in_batches(emails, extract_batch)

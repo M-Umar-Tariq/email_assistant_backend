@@ -1,80 +1,52 @@
-"""
-Semantic search: embed query -> Qdrant -> Cohere rerank -> return emails.
-Content comes entirely from Qdrant; mutable state (read/starred) from MongoDB.
-"""
+"""Semantic email search: embed the query, find similar chunks in Qdrant, rerank with Cohere."""
 
-from django.conf import settings
-from qdrant_client.models import Filter, FieldCondition, MatchValue
-
-from database.db import get_qdrant, email_metadata_col
-from api.utils.embedding import embed_text
+from api.emails.serialization import serialize_email
 from api.utils.rerank import rerank
+from api.utils.vector_store import search_chunks
+from database.db import email_metadata_col
+
+_LIST_PROJECTION = {"body_text": 0, "attachment_text": 0, "thread_replies": 0, "sent_replies": 0}
 
 
-def search_emails(
-    user_id: str,
-    query: str,
-    mailbox_id: str | None = None,
-    limit: int = 20,
-) -> list[dict]:
-    query_vector = embed_text(query)
+# Oversampling factors: how many chunks to pull from Qdrant, and how many of those to
+# send to the reranker, relative to the number of emails asked for. Both cost latency.
+CANDIDATE_FACTOR = 3
+RERANK_FACTOR = 2
+MAX_CANDIDATES = 100
 
-    must_filters = [FieldCondition(key="user_id", match=MatchValue(value=user_id))]
-    if mailbox_id:
-        must_filters.append(FieldCondition(key="mailbox_id", match=MatchValue(value=mailbox_id)))
 
-    qdrant = get_qdrant()
-    search_response = qdrant.query_points(
-        collection_name=settings.QDRANT_COLLECTION_EMAIL_CHUNKS,
-        query=query_vector,
-        query_filter=Filter(must=must_filters),
-        limit=100,
-        with_payload=True,
-    )
-    results = search_response.points
-
-    if not results:
+def ranked_email_ids(user_id: str, query: str, mailbox_id: str | None = None, limit: int = 20,
+                     candidates: int | None = None) -> list[tuple[str, float]]:
+    """Return [(email_id, relevance)] best first, one entry per email."""
+    candidates = candidates or min(MAX_CANDIDATES, max(40, limit * CANDIDATE_FACTOR))
+    chunks = search_chunks(user_id, query, mailbox_id, limit=candidates)
+    if not chunks:
         return []
-
     documents = [
-        f"Subject: {r.payload.get('subject', '')}\n{r.payload.get('body_chunk', '')}"
-        for r in results
+        f"Subject: {c.get('subject', '')}\nFrom: {c.get('from_name', '')} <{c.get('from_email', '')}>\n\n{c.get('body_chunk', '')}"
+        for c in chunks
     ]
-
-    reranked = rerank(query, documents, top_n=min(limit * 3, len(documents)))
-
-    seen_email_ids = []
-    email_list = []
-    for item in reranked:
-        idx = item["index"]
-        payload = results[idx].payload
-        email_id = payload.get("email_id", "")
-        if email_id in seen_email_ids:
-            continue
-        seen_email_ids.append(email_id)
-
-        # Mutable state from MongoDB
-        meta = email_metadata_col().find_one({"_id": email_id})
-        thread_count = 1
-        if meta:
-            thread_count += len(meta.get("thread_replies", [])) + len(meta.get("sent_replies", []))
-
-        email_list.append({
-            "id": email_id,
-            "mailbox_id": payload.get("mailbox_id", ""),
-            "subject": payload.get("subject", ""),
-            "from_name": payload.get("from_name", ""),
-            "from_email": payload.get("from_email", ""),
-            "date": meta.get("date") if meta else None,
-            "preview": payload.get("preview", ""),
-            "read": meta.get("read", False) if meta else False,
-            "starred": meta.get("starred", False) if meta else False,
-            "priority": payload.get("priority", "medium"),
-            "thread_count": thread_count,
-            "relevance_score": item["relevance_score"],
-        })
-
-        if len(email_list) >= limit:
+    ranked: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for item in rerank(query, documents, top_n=min(len(documents), max(20, limit * RERANK_FACTOR))):
+        email_id = chunks[item["index"]].get("email_id")
+        if email_id and email_id not in seen:
+            seen.add(email_id)
+            ranked.append((email_id, item["relevance_score"]))
+        if len(ranked) >= limit:
             break
+    return ranked
 
-    return email_list
+
+def search_emails(user_id: str, query: str, mailbox_id: str | None = None, limit: int = 20) -> list[dict]:
+    ranked = ranked_email_ids(user_id, query, mailbox_id, limit)
+    docs = {
+        doc["_id"]: doc
+        for doc in email_metadata_col().find({"_id": {"$in": [eid for eid, _ in ranked]}, "user_id": user_id}, dict(_LIST_PROJECTION))
+    }
+    # Vectors of deleted emails can outlive them briefly; only return emails that still exist.
+    return [
+        {**serialize_email(docs[email_id]), "relevance_score": score}
+        for email_id, score in ranked
+        if email_id in docs
+    ]

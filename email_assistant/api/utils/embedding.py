@@ -1,20 +1,19 @@
-"""OpenAI embedding helper."""
+"""OpenAI embedding helpers."""
 
 from django.conf import settings
-from openai import OpenAI
 
+from api.utils.llm import openai_client
 
-def _client() -> OpenAI:
-    return OpenAI(api_key=settings.OPENAI_API_KEY)
+_MAX_INPUTS_PER_CALL = 100
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Return embeddings for a list of texts (batch call)."""
-    resp = _client().embeddings.create(
-        input=texts,
-        model=settings.OPENAI_EMBEDDING_MODEL,
-    )
-    return [item.embedding for item in resp.data]
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), _MAX_INPUTS_PER_CALL):
+        batch = [text or " " for text in texts[start:start + _MAX_INPUTS_PER_CALL]]
+        response = openai_client().embeddings.create(input=batch, model=settings.OPENAI_EMBEDDING_MODEL)
+        vectors.extend(item.embedding for item in response.data)
+    return vectors
 
 
 def embed_text(text: str) -> list[float]:

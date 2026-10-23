@@ -1,28 +1,23 @@
-"""Split text into overlapping chunks by token count using tiktoken."""
+"""Split text into overlapping token chunks for embedding."""
 
-from django.conf import settings
+from functools import lru_cache
+
 import tiktoken
+from django.conf import settings
 
 
-def chunk_text(text: str, model: str | None = None) -> list[str]:
-    """
-    Split `text` into overlapping chunks of CHUNK_SIZE_TOKENS with
-    CHUNK_OVERLAP_TOKENS overlap.  Returns a list of text chunks.
-    """
-    model = model or settings.OPENAI_EMBEDDING_MODEL
+@lru_cache(maxsize=1)
+def _encoding():
     try:
-        enc = tiktoken.encoding_for_model(model)
+        return tiktoken.encoding_for_model(settings.OPENAI_EMBEDDING_MODEL)
     except KeyError:
-        enc = tiktoken.get_encoding("cl100k_base")
+        return tiktoken.get_encoding("cl100k_base")
 
-    tokens = enc.encode(text)
-    chunk_size = settings.CHUNK_SIZE_TOKENS
-    overlap = settings.CHUNK_OVERLAP_TOKENS
-    chunks: list[str] = []
-    start = 0
-    while start < len(tokens):
-        end = start + chunk_size
-        chunk_tokens = tokens[start:end]
-        chunks.append(enc.decode(chunk_tokens))
-        start += chunk_size - overlap
-    return chunks if chunks else [text]
+
+def chunk_text(text: str) -> list[str]:
+    encoding = _encoding()
+    tokens = encoding.encode(text)
+    size = settings.CHUNK_SIZE_TOKENS
+    step = max(1, size - settings.CHUNK_OVERLAP_TOKENS)
+    chunks = [encoding.decode(tokens[start:start + size]) for start in range(0, len(tokens), step)]
+    return chunks or [text]

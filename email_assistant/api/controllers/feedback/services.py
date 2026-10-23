@@ -1,30 +1,22 @@
-"""Store user feedback in MongoDB."""
-
-from __future__ import annotations
-
 import uuid
 from datetime import datetime, timezone
 
 from database.db import feedback_col
 
-MAX_LEN = 8000
-ALLOWED_CATEGORIES = frozenset({"bug", "idea", "general"})
+MAX_LENGTH = 8000
+CATEGORIES = ("bug", "idea", "general")
 
 
-def submit_feedback(user_id: str, message: str, category: str | None) -> dict | None:
-    text = (message or "").strip()
-    if not text:
+def submit_feedback(user_id: str, message, category) -> dict | None:
+    text = str(message or "").strip()
+    if not text or len(text) > MAX_LENGTH:
         return None
-    if len(text) > MAX_LEN:
-        return None
-    cat = (category or "general").strip().lower()
-    if cat not in ALLOWED_CATEGORIES:
-        cat = "general"
+    category = str(category or "general").strip().lower()
     doc = {
         "_id": str(uuid.uuid4()),
         "user_id": user_id,
         "message": text,
-        "category": cat,
+        "category": category if category in CATEGORIES else "general",
         "created_at": datetime.now(timezone.utc),
     }
     feedback_col().insert_one(doc)

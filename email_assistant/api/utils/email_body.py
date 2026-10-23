@@ -1,29 +1,22 @@
-"""Clean email body for storage and display: strip HTML, collapse long URLs."""
+"""Turn raw email bodies (plain text or HTML) into readable plain text."""
 
 import re
 from html import unescape
 
-
-def collapse_long_urls_in_html(html: str) -> str:
-    """Collapse long tracking/redirect URLs in href attributes only — never touch src (images)."""
-    if not html or not html.strip():
-        return html
-    # Only shorten URLs that appear in href="..." not src="..."
-    # We replace the display text of <a> tags with very long hrefs, but keep the href itself intact
-    return html
+_INVISIBLE_BLOCKS = re.compile(r"<(style|script|head)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_LINE_BREAK_TAGS = re.compile(r"<\s*(br|/p|/div|/tr|/li|/h[1-6])[^>]*>", re.IGNORECASE)
 
 
 def clean_email_body(raw: str) -> str:
-    """Strip HTML, collapse long tracking/redirect URLs, and normalize whitespace for readable display."""
+    """Strip HTML, shorten long tracking URLs and normalise whitespace."""
     if not raw or not raw.strip():
-        return raw
-    text = raw
-    # Strip HTML tags
+        return ""
+    text = _INVISIBLE_BLOCKS.sub(" ", raw)
+    text = _LINE_BREAK_TAGS.sub("\n", text)
     text = re.sub(r"<[^>]+>", " ", text)
     text = unescape(text)
-    # Replace long URLs (tracking links, redirects) with [link] so body is readable
-    text = re.sub(r"https?://[^\s\]\)\"]{50,}", "[link]", text)
-    # Collapse multiple spaces/newlines
-    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"https?://[^\s\])\"]{50,}", "[link]", text)
+    text = re.sub(r"[ \t ]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
