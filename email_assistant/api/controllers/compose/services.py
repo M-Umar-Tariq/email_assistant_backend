@@ -1,97 +1,195 @@
+
+"""Services for email drafting, rewriting, and contact intelligence."""
+
 import json
-from collections import Counter
 
-from api.utils.llm import chat
-from api.utils.qdrant_helpers import scroll_all_chunk0
+from api.controllers.compose import dal
+from api.controllers.settings.services import get_user_preferences_prompt
+from api.controllers.assistant.llm import chat, chat_stream
+from api.prompts import (
+    DRAFT_PROMPT,
+    DRAFT_STYLE_NOTE,
+    REWRITE_INSTRUCTIONS,
+    REWRITE_PROMPT,
+)
 
 
-def generate_draft(to: str = "", subject: str = "", context: str = "", tone: str = "formal", sender_name: str = "", user_id: str = "") -> str:
-    name_for_signoff = sender_name.strip() if sender_name else "the sender"
-    prompt = (
-        f"To: {to}\nSubject: {subject}\n"
-        f"Context/instructions: {context}\nTone: {tone}\n"
-        f"MY NAME IS: {name_for_signoff}"
+def _draft_system_prompt(user_id: str, tone: str, signer: str) -> str:
+    prompt = DRAFT_PROMPT.format(tone=tone or "formal", signer=signer)
+    preferences = get_user_preferences_prompt(user_id)
+    if preferences:
+        prompt += DRAFT_STYLE_NOTE.format(preferences=preferences)
+    return prompt
+
+
+def _rewrite_system_prompt(action: str) -> str:
+    instruction = REWRITE_INSTRUCTIONS.get(action, REWRITE_INSTRUCTIONS["polish"])
+    return REWRITE_PROMPT.format(instruction=instruction)
+
+
+# --------------------------------------------------
+# Generate Email Draft
+# --------------------------------------------------
+
+def generate_draft(
+    user_id: str,
+    to: str,
+    subject: str,
+    context: str,
+    tone: str,
+    sender_name: str,
+) -> str:
+
+    signer = sender_name.strip() or "the sender"
+    system_prompt = _draft_system_prompt(user_id, tone, signer)
+
+    # Build user message
+    user_message = (
+        f"To: {to}\n"
+        f"Subject: {subject}\n"
+        f"Context/instructions: {context}"
     )
 
-    style_note = ""
-    if user_id:
-        from api.controllers.settings.services import get_user_preferences_prompt
-        prefs = get_user_preferences_prompt(user_id)
-        if prefs:
-            style_note = f"\n{prefs}\nHonour the user's preferred draft style when writing.\n"
-
-    return chat(
-        system_prompt=(
-            "You are an email drafting assistant. Write a professional email "
-            "based on the details below. Use the specified tone. "
-            f"IMPORTANT: The sender's name is \"{name_for_signoff}\". "
-            f"You MUST sign off using exactly \"{name_for_signoff}\" — "
-            "NEVER write [Your Name], [Name], or any placeholder. "
-            "Return ONLY the email body text (no subject line, no metadata)."
-            + style_note
-        ),
-        user_message=prompt,
+    # Generate email using LLM with Flagship model
+    draft = chat(
+        system_prompt=system_prompt,
+        user_message=user_message,
         temperature=0.7,
+        tier="flagship",
     )
 
+    return draft.strip()
 
-def rewrite(text: str, action: str = "polish", target_language: str | None = None) -> str:
-    instructions = {
-        "shorten": "Make this email more concise while preserving all key points.",
-        "polish": "Improve the clarity, flow, and professionalism of this email.",
-        "translate": f"Translate this email to {target_language or 'Spanish'} while keeping the tone.",
-        "rewrite": "Rewrite this email with a fresh approach while keeping the same message.",
-    }
-    instruction = instructions.get(action, instructions["polish"])
 
-    return chat(
-        system_prompt=f"You are an email editing assistant. {instruction} Return ONLY the rewritten email body.",
+# --------------------------------------------------
+# Stream Email Draft Generation (SSE)
+# --------------------------------------------------
+
+def generate_draft_stream(
+    user_id: str,
+    to: str,
+    subject: str,
+    context: str,
+    tone: str,
+    sender_name: str,
+):
+    """Stream generated email draft token by token via SSE."""
+
+    signer = sender_name.strip() or "the sender"
+    system_prompt = _draft_system_prompt(user_id, tone, signer)
+
+    user_message = (
+        f"To: {to}\n"
+        f"Subject: {subject}\n"
+        f"Context/instructions: {context}"
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message},
+    ]
+
+    full_text = []
+
+    for token in chat_stream(messages, temperature=0.7, tier="flagship"):
+        full_text.append(token)
+        yield f"event: delta\ndata: {json.dumps({'text': token})}\n\n"
+
+    done_payload = {"draft": "".join(full_text).strip()}
+    yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+
+
+# --------------------------------------------------
+# Rewrite Email
+# --------------------------------------------------
+
+def rewrite(
+    text: str,
+    action: str,
+) -> str:
+
+    system_prompt = _rewrite_system_prompt(action)
+
+    # Rewrite email using LLM with Flagship model
+    rewritten = chat(
+        system_prompt=system_prompt,
         user_message=text,
         temperature=0.6,
+        tier="flagship",
     )
 
+    return rewritten.strip()
 
-def proofread(text: str) -> list[dict]:
-    raw = chat(
-        system_prompt=(
-            "You are a professional proofreader. Analyze the email below for grammar, "
-            "tone, clarity, style, and wordiness issues. Return a JSON array with objects:\n"
-            '[{"type": "grammar|tone|clarity|style|wordiness", '
-            '"severity": "error|warning|suggestion", '
-            '"original": "the problematic text", '
-            '"suggestion": "the corrected text", '
-            '"explanation": "brief explanation"}]\n'
-            "If no issues found, return an empty array []. Return ONLY valid JSON."
-        ),
-        user_message=text,
-        temperature=0.3,
+
+# --------------------------------------------------
+# Stream Email Rewrite (SSE)
+# --------------------------------------------------
+
+def rewrite_stream(
+    text: str,
+    action: str,
+):
+    """Stream rewritten email body token by token via SSE."""
+
+    system_prompt = _rewrite_system_prompt(action)
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": text},
+    ]
+
+    full_text = []
+
+    for token in chat_stream(messages, temperature=0.6, tier="flagship"):
+        full_text.append(token)
+        yield f"event: delta\ndata: {json.dumps({'text': token})}\n\n"
+
+    done_payload = {"rewritten": "".join(full_text).strip()}
+    yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+
+
+# --------------------------------------------------
+# Get Contact Intelligence
+# --------------------------------------------------
+
+def contact_intelligence(
+    user_id: str,
+    email_address: str,
+) -> dict | None:
+
+    # Fetch contact's email history
+    total, recent = dal.fetch_contact_emails(
+        user_id,
+        email_address,
     )
-    try:
-        results = json.loads(raw)
-        for i, r in enumerate(results):
-            r["id"] = f"pr-{i}"
-        return results
-    except (json.JSONDecodeError, TypeError):
-        return []
 
-
-def get_contact_intelligence(user_id: str, email_address: str) -> dict | None:
-    """Aggregate contact info from Qdrant (content store)."""
-    all_emails = scroll_all_chunk0(user_id)
-    matching = [e for e in all_emails if e.get("from_email") == email_address]
-
-    if not matching:
+    # Return None if no emails exist
+    if not total:
         return None
 
-    name = next((e.get("from_name", "") for e in matching if e.get("from_name")), "")
-    dates = [e.get("date", "") for e in matching if e.get("date")]
-    last_contact = max(dates) if dates else None
-    subjects = [e.get("subject", "") for e in matching if e.get("subject")]
+    # Find contact's name from recent emails
+    contact_name = ""
 
+    for email in recent:
+        name = email.get("from_name")
+
+        if name:
+            contact_name = name
+            break
+
+    # Extract recent email subjects
+    recent_subjects = []
+
+    for email in recent:
+        recent_subjects.append(
+            email.get("subject", "")
+        )
+
+    # Return contact information
     return {
         "email": email_address,
-        "name": name,
-        "total_emails": len(matching),
-        "last_contact": last_contact,
-        "recent_subjects": subjects[:5],
+        "name": contact_name,
+        "total_emails": total,
+        "last_contact": recent[0].get("date"),
+        "recent_subjects": recent_subjects,
     }

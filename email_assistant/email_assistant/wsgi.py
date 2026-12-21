@@ -1,11 +1,4 @@
-"""
-WSGI config for email_assistant project.
-
-It exposes the WSGI callable as a module-level variable named ``application``.
-
-For more information on this file, see
-https://docs.djangoproject.com/en/6.0/howto/deployment/wsgi/
-"""
+"""WSGI entry point. Also runs one-time startup maintenance for serving processes."""
 
 import os
 
@@ -14,3 +7,7 @@ from django.core.wsgi import get_wsgi_application
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "email_assistant.settings")
 
 application = get_wsgi_application()
+
+from database.db import run_startup_tasks  # noqa: E402  (needs Django settings loaded)
+
+run_startup_tasks()

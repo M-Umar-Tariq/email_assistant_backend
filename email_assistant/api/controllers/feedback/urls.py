@@ -1,7 +1,6 @@
 from django.urls import path
-
-from . import views
+from . import view
 
 urlpatterns = [
-    path("", views.feedback_submit, name="feedback-submit"),
+    path("submit/", view.feedback_submit, name="feedback-submit"),
 ]

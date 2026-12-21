@@ -1,15 +1,29 @@
-from django.db import models
+"""User entity model."""
+
+from datetime import datetime, timezone
+from typing import Optional
+from pydantic import Field
+from database.models.base import BaseEntity
 
 
-class User(models.Model):
-    """Django model for MongoDB `users` collection (migrations/ORM)."""
-    email = models.CharField(max_length=255, unique=True)
-    password_hash = models.CharField(max_length=255)
-    name = models.CharField(max_length=255)
-    timezone = models.CharField(max_length=64, default="UTC")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+class User(BaseEntity):
+    id: Optional[str] = Field(default=None, alias="_id")
+    email: str
+    password_hash: str
+    name: str = ""
+    first_name: str = ""
+    last_name: str = ""
+    timezone: str = "UTC"
+    disabled: bool = False
+    is_admin: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-    class Meta:
-        db_table = "users"
-        managed = True
+
+class RefreshToken(BaseEntity):
+    id: Optional[str] = Field(default=None, alias="_id")
+    token: str
+    user_id: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    expires_at: datetime
+

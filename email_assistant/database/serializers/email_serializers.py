@@ -1,51 +1,152 @@
+"""Email request, action, and outbox serializers."""
+
 from rest_framework import serializers
 
 
-class EmailListResponseSerializer(serializers.Serializer):
-    id = serializers.CharField()
-    mailbox_id = serializers.CharField()
-    subject = serializers.CharField()
-    from_name = serializers.CharField()
-    from_email = serializers.CharField()
-    to = serializers.ListField()
-    date = serializers.DateTimeField()
-    preview = serializers.CharField()
-    read = serializers.BooleanField()
-    starred = serializers.BooleanField()
-    labels = serializers.ListField(child=serializers.CharField())
-    has_attachment = serializers.BooleanField()
-    priority = serializers.CharField()
-    ai_summary = serializers.CharField(allow_null=True)
-    sentiment_score = serializers.FloatField(allow_null=True)
-    snoozed_until = serializers.DateTimeField(allow_null=True)
-
-
-class EmailDetailResponseSerializer(EmailListResponseSerializer):
-    body = serializers.CharField()
-    thread_id = serializers.CharField(allow_null=True)
-    total_chunks = serializers.IntegerField()
-
-
 class EmailUpdateSerializer(serializers.Serializer):
-    read = serializers.BooleanField(required=False)
-    starred = serializers.BooleanField(required=False)
-    labels = serializers.ListField(child=serializers.CharField(), required=False)
+    read = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+    )
+    starred = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+    )
+    labels = serializers.ListField(
+        child=serializers.CharField(max_length=128),
+        required=False,
+    )
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError(
+                "Provide at least one of 'read', 'starred' or 'labels' to update."
+            )
+        return attrs
 
 
-class EmailSnoozeSerializer(serializers.Serializer):
-    hours = serializers.IntegerField(min_value=1)
+class SnoozeSerializer(serializers.Serializer):
+    hours = serializers.IntegerField(
+        min_value=1,
+        max_value=24 * 365,
+        required=False,
+        default=24,
+    )
 
 
-class EmailSendSerializer(serializers.Serializer):
+class BulkIdsSerializer(serializers.Serializer):
+    email_ids = serializers.ListField(
+        child=serializers.CharField(),
+        allow_empty=True,
+        required=False,
+        default=list,
+    )
+
+
+class BulkUpdateSerializer(BulkIdsSerializer):
+    read = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+    )
+    starred = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+    )
+
+    def validate(self, attrs):
+        if attrs.get("read") is None and attrs.get("starred") is None:
+            raise serializers.ValidationError(
+                "Provide at least one of 'read' or 'starred' to update."
+            )
+        return attrs
+
+
+class BulkSnoozeSerializer(BulkIdsSerializer):
+    hours = serializers.IntegerField(
+        min_value=1,
+        max_value=24 * 365,
+        required=False,
+        default=24,
+    )
+
+
+class MailboxScopeSerializer(serializers.Serializer):
+    mailbox_id = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+
+
+class SendSerializer(serializers.Serializer):
     mailbox_id = serializers.CharField()
-    to = serializers.ListField(child=serializers.EmailField())
-    cc = serializers.ListField(child=serializers.EmailField(), required=False, default=[])
-    subject = serializers.CharField()
-    body = serializers.CharField()
-    reply_to_email_id = serializers.CharField(required=False, allow_blank=True)
+    to = serializers.ListField(
+        child=serializers.EmailField(),
+        allow_empty=False,
+    )
+    cc = serializers.ListField(
+        child=serializers.EmailField(),
+        required=False,
+        default=list,
+    )
+    subject = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    body = serializers.CharField(allow_blank=True, default="")
 
 
-class EmailForwardSerializer(serializers.Serializer):
-    mailbox_id = serializers.CharField()
-    to = serializers.ListField(child=serializers.EmailField())
-    body = serializers.CharField(required=False, default="")
+class ReplySerializer(serializers.Serializer):
+    mailbox_id = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    to = serializers.ListField(
+        child=serializers.EmailField(),
+        required=False,
+        default=list,
+    )
+    cc = serializers.ListField(
+        child=serializers.EmailField(),
+        required=False,
+        default=list,
+    )
+    subject = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    body = serializers.CharField(allow_blank=True, default="")
+
+
+class ForwardSerializer(serializers.Serializer):
+    mailbox_id = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    to = serializers.ListField(
+        child=serializers.EmailField(),
+        allow_empty=False,
+    )
+    cc = serializers.ListField(
+        child=serializers.EmailField(),
+        required=False,
+        default=list,
+    )
+    subject = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    body = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+

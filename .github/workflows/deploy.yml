@@ -37,8 +37,8 @@ jobs:
           & $python -m pip install -r requirements.txt
           & $python -m pip install waitress
 
-          & $python manage.py migrate
-          & $python manage.py collectstatic --noinput
+          & $python manage.py check
+          & $python manage.py migrate_email_content
 
           pm2 restart email-backend
           pm2 save

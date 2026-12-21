@@ -1,7 +1,7 @@
 from django.urls import path
-from . import views
+from . import view
 
 urlpatterns = [
-    path("", views.settings_view, name="settings"),
-    path("relabel/", views.relabel_emails, name="settings-relabel"),
+    path("view/", view.settings_view, name="settings-view"),
+    path("relabel/", view.relabel_emails, name="settings-relabel"),
 ]

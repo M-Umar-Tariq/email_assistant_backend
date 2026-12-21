@@ -1,144 +1,341 @@
-from datetime import datetime, timezone
 
-from database.db import user_settings_col, next_user_settings_int_id
+"""Services for managing user settings and email classification."""
 
+from api.controllers.settings import dal
+
+
+# --------------------------------------------------
+# Automatic Synchronization Settings
+# --------------------------------------------------
+
+# Allowed synchronization intervals in minutes
+# 0 means automatic synchronization is disabled
+AUTO_SYNC_CHOICES = (
+    0,
+    5,
+    15,
+    30,
+    60,
+    180,
+    360,
+    720,
+    1440,
+)
+
+DEFAULT_AUTO_SYNC_MINUTES = 15
+
+
+# --------------------------------------------------
+# Default User Settings
+# --------------------------------------------------
+
+DEFAULT_SETTINGS = {
+    # Notifications
+    "daily_briefing": True,
+    "slack_digest": False,
+    "critical_alerts": True,
+
+    # AI features
+    "ai_suggestions": True,
+    "auto_labeling": True,
+    "thread_summaries": True,
+
+    # Email synchronization
+    "sync_range_months": 12,
+    "auto_sync_minutes": DEFAULT_AUTO_SYNC_MINUTES,
+
+    # User preferences
+    "occupation": "",
+    "important_emails_notes": "",
+    "draft_style_notes": "",
+    "ai_label_rules": [],
+
+    # Onboarding
+    "onboarding_completed": False,
+}
+
+
+# --------------------------------------------------
+# Create Default Settings
+# --------------------------------------------------
+
+def create_default_settings(user_id: str) -> None:
+
+    # Insert default settings for the user
+    dal.insert_default_settings(
+        user_id,
+        DEFAULT_SETTINGS,
+    )
+
+
+# --------------------------------------------------
+# Get Automatic Synchronization Interval
+# --------------------------------------------------
+
+def auto_sync_minutes(user_id: str) -> int:
+    """Return the user's sync interval. Zero disables automatic sync."""
+
+    # Get stored synchronization interval
+    stored = dal.get_auto_sync_minutes_val(
+        user_id
+    )
+
+    # Return stored value if supported
+    if stored in AUTO_SYNC_CHOICES:
+        return stored
+
+    # Otherwise use default interval
+    return DEFAULT_AUTO_SYNC_MINUTES
+
+
+# --------------------------------------------------
+# Get User Settings
+# --------------------------------------------------
 
 def get_settings(user_id: str) -> dict:
-    doc = user_settings_col().find_one({"user_id": user_id})
+
+    # Step 1: Find user's settings
+    doc = dal.find_user_settings(
+        user_id
+    )
+
+    # Step 2: Create settings if they do not exist
     if not doc:
-        doc = _default_settings(user_id)
-        doc["id"] = next_user_settings_int_id()
-        user_settings_col().insert_one(doc)
+
+        create_default_settings(user_id)
+
+        # Retrieve settings again
+        doc = dal.find_user_settings(
+            user_id
+        )
+
+    # Step 3: Format settings for API response
     return _serialize(doc)
 
 
-def update_settings(user_id: str, data: dict) -> dict:
-    data["updated_at"] = datetime.now(timezone.utc)
-    col = user_settings_col()
-    if col.count_documents({"user_id": user_id}, limit=1) == 0:
-        base = _default_settings(user_id)
-        base["id"] = next_user_settings_int_id()
-        base.update(data)
-        col.insert_one(base)
-        return get_settings(user_id)
-    col.update_one({"user_id": user_id}, {"$set": data})
+# --------------------------------------------------
+# Update User Settings
+# --------------------------------------------------
+
+def update_settings(
+    user_id: str,
+    data: dict,
+) -> dict:
+
+    # Step 1: Ensure default settings exist
+    create_default_settings(user_id)
+
+    # Step 2: Update settings in database
+    dal.update_user_settings(
+        user_id,
+        data,
+    )
+
+    # Step 3: Return updated settings
     return get_settings(user_id)
 
 
-def _default_settings(user_id: str) -> dict:
-    return {
-        "user_id": user_id,
-        "daily_briefing": True,
-        "slack_digest": False,
-        "critical_alerts": True,
-        "ai_suggestions": True,
-        "auto_labeling": True,
-        "thread_summaries": True,
-        "sync_range_months": 12,
-        "occupation": "",
-        "important_emails_notes": "",
-        "draft_style_notes": "",
-        "ai_label_rules": [],
-        "onboarding_completed": False,
-        "updated_at": datetime.now(timezone.utc),
-    }
+# --------------------------------------------------
+# Get Automatic Email Labeling Rules
+# --------------------------------------------------
 
+def get_label_rules(user_id: str) -> list[dict]:
+    """Return labeling rules only when automatic labeling is enabled."""
+
+    # Get user settings
+    settings = get_settings(user_id)
+
+    # Return empty rules when automatic labeling is disabled
+    if not settings["auto_labeling"]:
+        return []
+
+    # Return configured labeling rules
+    return settings["ai_label_rules"]
+
+
+# --------------------------------------------------
+# Build User Preferences for AI Prompts
+# --------------------------------------------------
 
 def get_user_preferences_prompt(user_id: str) -> str:
-    """Build a plain-text block describing the user's stated preferences.
-    Designed to be injected into LLM system prompts."""
-    doc = user_settings_col().find_one({"user_id": user_id}) or {}
+    """Build a text block describing the user's preferences for the AI."""
+
+    # Step 1: Get user settings
+    settings = get_settings(user_id)
 
     parts: list[str] = []
 
-    occ = (doc.get("occupation") or "").strip()
-    if occ:
-        parts.append(f"Occupation/role: {occ}")
+    # Step 2: Add occupation
+    if settings["occupation"].strip():
 
-    imp = (doc.get("important_emails_notes") or "").strip()
-    if imp:
-        parts.append(f"Important emails: {imp}")
+        parts.append(
+            f"Occupation/role: {settings['occupation'].strip()}"
+        )
 
-    draft = (doc.get("draft_style_notes") or "").strip()
-    if draft:
-        parts.append(f"Preferred draft style: {draft}")
+    # Step 3: Add important email preferences
+    if settings["important_emails_notes"].strip():
 
-    rules = doc.get("ai_label_rules")
-    if isinstance(rules, list) and rules:
-        lines = [f"  - {r.get('name','')}: {r.get('instruction','')}" for r in rules if r.get("name")]
-        if lines:
-            parts.append("Custom label rules:\n" + "\n".join(lines))
+        parts.append(
+            f"Important emails: {settings['important_emails_notes'].strip()}"
+        )
 
+    # Step 4: Add preferred writing style
+    if settings["draft_style_notes"].strip():
+
+        parts.append(
+            f"Preferred draft style: {settings['draft_style_notes'].strip()}"
+        )
+
+    # Step 5: Format custom labeling rules
+    rules = []
+
+    for rule in settings["ai_label_rules"]:
+
+        # Skip rules without a name
+        if not rule.get("name"):
+            continue
+
+        rule_text = (
+            f"  - {rule['name']}: "
+            f"{rule.get('instruction', '')}"
+        )
+
+        rules.append(rule_text)
+
+    # Step 6: Add custom labeling rules to preferences
+    if rules:
+
+        parts.append(
+            "Custom label rules:\n" + "\n".join(rules)
+        )
+
+    # Step 7: Return empty prompt if no preferences exist
     if not parts:
         return ""
 
-    return "USER PREFERENCES (stated by the user):\n" + "\n".join(parts)
+    # Step 8: Build final AI preferences prompt
+    return (
+        "USER PREFERENCES (stated by the user):\n"
+        + "\n".join(parts)
+    )
 
 
-def relabel_all_emails(user_id: str) -> dict:
-    """Re-classify ALL of the user's emails using their current ai_label_rules.
-    Also refreshes priority. Returns count of updated emails."""
-    from database.db import email_metadata_col
-    from api.utils.qdrant_helpers import get_emails_content_batch
-    from api.utils.classify import assign_labels_batch, classify_emails_batch
+# --------------------------------------------------
+# Relabel All Inbox Emails
+# --------------------------------------------------
 
+def relabel_all_emails(user_id: str) -> None:
+    """Reclassify the labels and priorities of all inbox emails."""
+
+    # Import classification functions
+    from api.controllers.assistant.classify import (
+        assign_labels_batch,
+        classify_emails_batch,
+    )
+
+    # Step 1: Get user's custom labeling rules
     settings = get_settings(user_id)
-    label_rules = settings.get("ai_label_rules") or []
 
-    col = email_metadata_col()
-    docs = list(col.find({"user_id": user_id, "archived": False, "trashed": False}).sort("date", -1))
+    rules = settings["ai_label_rules"]
+
+    # Step 2: Fetch all inbox emails
+    docs = dal.fetch_inbox_emails_for_relabel(
+        user_id
+    )
+
+    # Stop if no emails exist
     if not docs:
-        return {"updated": 0}
+        return
 
-    email_ids = [str(d["_id"]) for d in docs]
-    content_map = get_emails_content_batch(email_ids, user_id)
+    # Step 3: Assign labels
+    if rules:
 
-    email_summaries = []
-    for doc in docs:
-        eid = str(doc["_id"])
-        c = content_map.get(eid, {})
-        email_summaries.append({
-            "subject": c.get("subject") or doc.get("subject", ""),
-            "from_name": c.get("from_name") or doc.get("from_name", ""),
-            "from_email": c.get("from_email") or doc.get("from_email", ""),
-            "preview": c.get("preview") or doc.get("preview", ""),
-        })
-
-    if label_rules:
-        all_labels = assign_labels_batch(email_summaries, label_rules)
-    else:
-        all_labels = [[] for _ in docs]
-
-    all_priorities = classify_emails_batch(email_summaries, user_id=user_id)
-
-    updated = 0
-    for doc, labels, cls in zip(docs, all_labels, all_priorities):
-        priority = cls.get("priority", "medium")
-        col.update_one(
-            {"_id": doc["_id"]},
-            {"$set": {"labels": labels, "priority": priority}},
+        labels = assign_labels_batch(
+            docs,
+            rules,
         )
-        updated += 1
 
-    return {"updated": updated}
+    else:
+        # Use empty labels when no rules exist
+        labels = [
+            []
+            for _ in docs
+        ]
 
+    # Step 4: Classify email priorities
+    priorities = classify_emails_batch(
+        docs,
+        user_id=user_id,
+    )
+
+    # Step 5: Update labels and priorities in database
+    for doc, doc_labels, priority in zip(
+        docs,
+        labels,
+        priorities,
+    ):
+
+        dal.update_email_classification(
+            doc["_id"],
+            doc_labels,
+            priority,
+        )
+
+
+# --------------------------------------------------
+# Count Emails for Relabeling
+# --------------------------------------------------
+
+def count_relabel_targets(user_id: str) -> int:
+
+    # Count inbox emails requiring reclassification
+    count = dal.count_relabel_targets(
+        user_id
+    )
+
+    return count
+
+
+def trigger_relabel(user_id: str) -> dict:
+    from api.controllers.mail.background import run_in_background
+    count = count_relabel_targets(user_id)
+    if count:
+        run_in_background(relabel_all_emails, user_id)
+        task_status = "started"
+    else:
+        task_status = "nothing_to_do"
+
+    return {
+        "updated": count,
+        "status": task_status,
+    }
+
+
+# --------------------------------------------------
+# Serialize User Settings
+# --------------------------------------------------
 
 def _serialize(doc: dict) -> dict:
-    rules = doc.get("ai_label_rules")
-    if not isinstance(rules, list):
-        rules = []
-    return {
-        "user_id": doc["user_id"],
-        "daily_briefing": doc.get("daily_briefing", True),
-        "slack_digest": doc.get("slack_digest", False),
-        "critical_alerts": doc.get("critical_alerts", True),
-        "ai_suggestions": doc.get("ai_suggestions", True),
-        "auto_labeling": doc.get("auto_labeling", True),
-        "thread_summaries": doc.get("thread_summaries", True),
-        "sync_range_months": doc.get("sync_range_months", 12),
-        "occupation": doc.get("occupation") or "",
-        "important_emails_notes": doc.get("important_emails_notes") or "",
-        "draft_style_notes": doc.get("draft_style_notes") or "",
-        "ai_label_rules": rules,
-        "onboarding_completed": bool(doc.get("onboarding_completed")),
+    """Convert stored user settings into an API response."""
+
+    # Step 1: Include user ID
+    result = {
+        "user_id": doc["user_id"]
     }
+
+    # Step 2: Include all settings with defaults
+    for key, default in DEFAULT_SETTINGS.items():
+
+        value = doc.get(key)
+
+        # Use default only when value is None
+        if value is None:
+            result[key] = default
+        else:
+            result[key] = value
+
+    # Step 3: Ensure labeling rules are a list
+    if not isinstance(result["ai_label_rules"], list):
+        result["ai_label_rules"] = []
+
+    return result

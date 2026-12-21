@@ -1,25 +1,33 @@
-from django.db import models
+"""Mailbox entity model."""
+
+from datetime import datetime, timezone
+from typing import Optional
+from pydantic import Field
+from database.models.base import BaseEntity
 
 
-class Mailbox(models.Model):
-    """Django model for MongoDB `mailboxes` collection (migrations/ORM)."""
-    user_id = models.CharField(max_length=255)
-    name = models.CharField(max_length=255)
-    email = models.CharField(max_length=255)
-    color = models.CharField(max_length=32, default="#0ea5e9")
-    imap_host = models.CharField(max_length=255)
-    imap_port = models.IntegerField(default=993)
-    imap_secure = models.BooleanField(default=True)
-    smtp_host = models.CharField(max_length=255)
-    smtp_port = models.IntegerField(default=587)
-    smtp_secure = models.BooleanField(default=True)
-    username = models.CharField(max_length=255)
-    encrypted_password = models.CharField(max_length=1024)
-    last_sync_at = models.DateTimeField(null=True, blank=True)
-    sync_status = models.CharField(max_length=64, default="pending")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+class Mailbox(BaseEntity):
+    id: Optional[str] = Field(default=None, alias="_id")
+    user_id: str
+    name: str = ""
+    email: str
+    color: str = "#0ea5e9"
+    provider: str = "imap"
+    auth_type: str = "password"
+    imap_host: str = ""
+    imap_port: int = 993
+    imap_secure: bool = True
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_secure: bool = True
+    username: str = ""
+    encrypted_password: str = ""
+    sync_status: str = "pending"
+    sync_started_at: Optional[datetime] = None
+    last_sync_at: Optional[datetime] = None
+    last_sync_error: Optional[str] = None
+    sync_total_fetched: int = 0
+    sync_processed: int = 0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-    class Meta:
-        db_table = "mailboxes"
-        managed = True
