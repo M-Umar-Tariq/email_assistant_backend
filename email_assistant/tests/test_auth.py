@@ -7,7 +7,7 @@ from database.db import refresh_tokens_col, user_settings_col
 
 def register(api, **overrides):
     payload = {"email": "new@example.com", "password": "password123", "name": "New User", **overrides}
-    return api.post("/auth/register/", payload)
+    return api.post("/authentication/register/", payload)
 
 
 class TestRegistration:
@@ -51,16 +51,16 @@ class TestRegistration:
 class TestLogin:
     def test_login_succeeds_whatever_the_capitalisation(self, api):
         register(api, email="person@example.com")
-        status, body = api.post("/auth/login/", {"email": "PERSON@EXAMPLE.COM", "password": "password123"})
+        status, body = api.post("/authentication/login/", {"email": "PERSON@EXAMPLE.COM", "password": "password123"})
         assert status == 200 and body["access_token"]
 
     def test_the_wrong_password_is_refused_without_saying_why(self, api):
         register(api)
-        status, body = api.post("/auth/login/", {"email": "new@example.com", "password": "wrong"})
+        status, body = api.post("/authentication/login/", {"email": "new@example.com", "password": "wrong"})
         assert status == 401 and body["error"] == "Invalid email or password"
 
     def test_an_unknown_address_gives_the_same_message(self, api):
-        status, body = api.post("/auth/login/", {"email": "nobody@example.com", "password": "password123"})
+        status, body = api.post("/authentication/login/", {"email": "nobody@example.com", "password": "password123"})
         assert status == 401 and body["error"] == "Invalid email or password"
 
     def test_a_disabled_account_cannot_log_in(self, api):
@@ -70,61 +70,61 @@ class TestLogin:
         from database.db import users_col
         users_col().update_one({"_id": ObjectId(body["user"]["id"])}, {"$set": {"disabled": True}})
 
-        status, body = api.post("/auth/login/", {"email": "new@example.com", "password": "password123"})
+        status, body = api.post("/authentication/login/", {"email": "new@example.com", "password": "password123"})
         assert status == 401 and body["error"] == "Account disabled"
 
 
 class TestTokens:
     def test_the_access_token_grants_access(self, api, user):
-        status, body = api.get("/auth/me/")
+        status, body = api.get("/authentication/me/")
         assert status == 200 and body["email"] == "user@example.com"
 
     @pytest.mark.parametrize("header", ["", "Bearer", "Bearer nonsense", "Basic abc"])
     def test_a_malformed_token_is_refused(self, api, user, header):
         api.token = header.replace("Bearer ", "") if header.startswith("Bearer ") else None
-        status, body = api.get("/auth/me/")
+        status, body = api.get("/authentication/me/")
         assert status == 401 and "error" in body
 
     def test_a_refresh_token_can_be_used_once(self, api):
         status, body = register(api)
         refresh = body["refresh_token"]
 
-        status, first = api.post("/auth/refresh/", {"refresh_token": refresh})
+        status, first = api.post("/authentication/refresh/", {"refresh_token": refresh})
         assert status == 200 and first["access_token"]
 
-        status, second = api.post("/auth/refresh/", {"refresh_token": refresh})
+        status, second = api.post("/authentication/refresh/", {"refresh_token": refresh})
         assert status == 401, "a refresh token must not be reusable"
 
     def test_consecutive_tokens_are_distinct(self, api):
         status, body = register(api)
-        first = api.post("/auth/refresh/", {"refresh_token": body["refresh_token"]})[1]
-        second = api.post("/auth/refresh/", {"refresh_token": first["refresh_token"]})[1]
+        first = api.post("/authentication/refresh/", {"refresh_token": body["refresh_token"]})[1]
+        second = api.post("/authentication/refresh/", {"refresh_token": first["refresh_token"]})[1]
         assert first["access_token"] != second["access_token"]
 
     def test_refresh_requires_a_token(self, api):
-        assert api.post("/auth/refresh/", {})[0] == 400
+        assert api.post("/authentication/refresh/", {})[0] == 400
 
     def test_an_access_token_cannot_be_used_to_refresh(self, api):
         status, body = register(api)
-        assert api.post("/auth/refresh/", {"refresh_token": body["access_token"]})[0] == 401
+        assert api.post("/authentication/refresh/", {"refresh_token": body["access_token"]})[0] == 401
 
     def test_logging_out_invalidates_the_refresh_token(self, api):
         status, body = register(api)
         api.token = body["access_token"]
 
-        api.post("/auth/logout/", {"refresh_token": body["refresh_token"]})
+        api.post("/authentication/logout/", {"refresh_token": body["refresh_token"]})
 
-        assert api.post("/auth/refresh/", {"refresh_token": body["refresh_token"]})[0] == 401
+        assert api.post("/authentication/refresh/", {"refresh_token": body["refresh_token"]})[0] == 401
         assert refresh_tokens_col().count_documents({"token": body["refresh_token"]}) == 0
 
 
 class TestProfile:
     def test_the_name_and_timezone_can_be_changed(self, api, user):
-        status, body = api.patch("/auth/me/", {"name": "Renamed", "timezone": "Asia/Karachi"})
+        status, body = api.patch("/authentication/me/", {"name": "Renamed", "timezone": "Asia/Karachi"})
         assert status == 200 and body["name"] == "Renamed" and body["timezone"] == "Asia/Karachi"
 
     def test_an_unknown_timezone_is_rejected(self, api, user):
-        status, body = api.patch("/auth/me/", {"timezone": "Mars/Olympus"})
+        status, body = api.patch("/authentication/me/", {"timezone": "Mars/Olympus"})
         assert status == 400 and "timezone" in body["error"]
 
 
@@ -134,13 +134,13 @@ class TestAccountDeletion:
         inbox("<a@x>")
         synced()
 
-        status, _ = api.post("/auth/delete-account/")
+        status, _ = api.post("/authentication/delete-account/")
         assert status == 204
 
         from database.db import email_bodies_col, email_metadata_col, mailboxes_col
         for collection in (email_metadata_col, email_bodies_col, mailboxes_col, user_settings_col):
             assert collection().count_documents({"user_id": user["id"]}) == 0, collection.__name__
-        assert api.get("/auth/me/")[0] == 401
+        assert api.get("/authentication/me/")[0] == 401
 
 
 class TestResetPassword:

@@ -25,7 +25,7 @@ def library(api, mailbox, inbox, synced, now):
 
 
 def listing(api, **params):
-    status, body = api.get("/emails/", **params)
+    status, body = api.get("/emails/list/", **params)
     assert status == 200, body
     return body
 
@@ -110,12 +110,12 @@ def test_mailbox_filter_only_returns_that_mailbox(api, library, mailbox):
     {"limit": "abc"}, {"offset": "-x"}, {"date_from": "yesterday"}, {"date_to": "13/05/2026"},
 ])
 def test_invalid_query_parameters_return_a_clear_error(api, library, params):
-    status, body = api.get("/emails/", **params)
+    status, body = api.get("/emails/list/", **params)
     assert status == 400 and "error" in body
 
 
 def test_limit_is_capped_so_a_client_cannot_ask_for_everything(api, library):
-    assert api.get("/emails/", limit=100000)[0] == 200
+    assert api.get("/emails/list/", limit=100000)[0] == 200
 
 
 def test_stats_counts_match_the_listing(api, library):
@@ -139,7 +139,7 @@ def test_unique_senders_are_grouped_case_insensitively(api, library, inbox, sync
     inbox("<dup@x>", sender="Alice <ALICE@example.com>", subject="Another", minutes_ago=5)
     synced(initial_sync=None)
 
-    status, body = api.get("/emails/unique-senders/")
+    status, body = api.get("/emails/senders/")
     assert status == 200
     senders = {sender["from_email"].lower(): sender for sender in body["senders"]}
     assert senders["alice@example.com"]["count"] == 2
@@ -147,7 +147,7 @@ def test_unique_senders_are_grouped_case_insensitively(api, library, inbox, sync
 
 
 def test_detail_returns_the_full_body_and_thread(api, library):
-    status, email = api.get(f"/emails/{library['<proj@x>']}/")
+    status, email = api.get(f"/emails/detail/{library['<proj@x>']}/")
     assert status == 200
     assert email["body_is_html"] and "E-Bike" in email["body"]
     assert len(email["thread_replies"]) == 1
@@ -155,7 +155,7 @@ def test_detail_returns_the_full_body_and_thread(api, library):
 
 
 def test_detail_of_a_missing_email_is_a_404(api, user):
-    assert api.get("/emails/does-not-exist/")[0] == 404
+    assert api.get("/emails/detail/does-not-exist/")[0] == 404
 
 
 def test_one_user_cannot_read_another_users_email(api, library, client):
@@ -163,13 +163,13 @@ def test_one_user_cannot_read_another_users_email(api, library, client):
 
     other = ApiClient(client)
     other.login(email="intruder@example.com")
-    assert other.get(f"/emails/{library['<proj@x>']}/")[0] == 404
-    assert other.get("/emails/")[1]["total"] == 0
+    assert other.get(f"/emails/detail/{library['<proj@x>']}/")[0] == 404
+    assert other.get("/emails/list/")[1]["total"] == 0
 
 
 def test_endpoints_require_authentication(api, library):
     api.token = None
-    for path in ("/emails/", "/emails/stats/", "/emails/folder-counts/", "/emails/unique-senders/"):
+    for path in ("/emails/list/", "/emails/stats/", "/emails/folder-counts/", "/emails/senders/"):
         assert api.get(path)[0] == 401, path
 
 
@@ -183,7 +183,7 @@ class TestFuzzyTokenLimit:
         inbox("<long@x>", subject=f"about {word} here", minutes_ago=5)
         synced()
 
-        status, body = api.get("/emails/", keyword=word)
+        status, body = api.get("/emails/list/", keyword=word)
 
         assert status == 200 and len(body["emails"]) == 1
 
@@ -191,7 +191,7 @@ class TestFuzzyTokenLimit:
         inbox("<p@x>", subject="Re: in-voice attached", minutes_ago=5)
         synced()
 
-        status, body = api.get("/emails/", keyword="invoice")
+        status, body = api.get("/emails/list/", keyword="invoice")
 
         assert status == 200 and len(body["emails"]) == 1
 
@@ -202,7 +202,7 @@ class TestFuzzyTokenLimit:
         email_metadata_col().update_one({"message_id": "<pri-high@x>"}, {"$set": {"priority": "high"}})
         email_metadata_col().update_one({"message_id": "<pri-low@x>"}, {"$set": {"priority": "low"}})
 
-        status, body = api.get("/emails/", priority="high")
+        status, body = api.get("/emails/list/", priority="high")
         assert status == 200
         subjects = [e["subject"] for e in body["emails"]]
         assert "Urgent matter" in subjects

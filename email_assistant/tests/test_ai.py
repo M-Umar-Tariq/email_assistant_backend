@@ -41,7 +41,7 @@ class TestRouting:
         route_as(openai, intent="general")
         openai.script[GENERAL] = "Hello! How can I help with your email?"
 
-        status, body = api.post("/ai/ask/", {"query": "hi there"})
+        status, body = api.post("/assistant/ask/", {"query": "hi there"})
 
         assert status == 200
         assert body["answer"] == "Hello! How can I help with your email?"
@@ -51,16 +51,16 @@ class TestRouting:
         route_as(openai, intent="off_topic")
         openai.script[OFF_TOPIC] = "I only help with email — want me to check your inbox?"
 
-        status, body = api.post("/ai/ask/", {"query": "what is the weather"})
+        status, body = api.post("/assistant/ask/", {"query": "what is the weather"})
 
         assert status == 200 and "only help with email" in body["answer"]
 
     def test_an_empty_question_is_rejected(self, api, user):
-        assert api.post("/ai/ask/", {"query": "   "})[0] == 400
+        assert api.post("/assistant/ask/", {"query": "   "})[0] == 400
 
     def test_the_question_requires_a_login(self, api):
         api.token = None
-        assert api.post("/ai/ask/", {"query": "hello"})[0] == 401
+        assert api.post("/assistant/ask/", {"query": "hello"})[0] == 401
 
 
 class TestRetrieval:
@@ -68,14 +68,14 @@ class TestRetrieval:
         route_as(openai)
         openai.script[MAILBOX] = "You have three recent emails."
 
-        status, body = api.post("/ai/ask/", {"query": "what came in recently?"})
+        status, body = api.post("/assistant/ask/", {"query": "what came in recently?"})
 
         assert status == 200 and body["answer"] == "You have three recent emails."
         assert {source["subject"] for source in body["sources"]} == {"Budget review", "Daily digest"}
 
     def test_the_prompt_contains_the_email_bodies_and_thread(self, api, conversation, openai):
         route_as(openai)
-        api.post("/ai/ask/", {"query": "summarise"})
+        api.post("/assistant/ask/", {"query": "summarise"})
 
         prompt = next(call["system"] for call in reversed(openai.calls) if "EMAIL CONTEXT" in call["system"])
         assert "ebike budget" in prompt
@@ -86,7 +86,7 @@ class TestRetrieval:
         route_as(openai, mode="search", limit=5)
         openai.script[MAILBOX] = "The budget email is from Alice."
 
-        status, body = api.post("/ai/ask/", {"query": "ebike budget"})
+        status, body = api.post("/assistant/ask/", {"query": "ebike budget"})
 
         assert status == 200
         assert any(source["subject"] == "Budget review" for source in body["sources"])
@@ -99,7 +99,7 @@ class TestRetrieval:
         route_as(openai, mode="search", limit=5)
         openai.script[MAILBOX] = "Found your invoice INV-99824."
 
-        status, body = api.post("/ai/ask/", {"query": "where is INV-99824?"})
+        status, body = api.post("/assistant/ask/", {"query": "where is INV-99824?"})
 
         assert status == 200
         assert any(source["subject"] == "Invoice details" for source in body["sources"])
@@ -109,7 +109,7 @@ class TestRetrieval:
         route_as(openai, period_label="last_year",
                  date_from="2001-01-01T00:00:00Z", date_to="2001-12-31T00:00:00Z")
 
-        status, body = api.post("/ai/ask/", {"query": "what did I get in 2001?"})
+        status, body = api.post("/assistant/ask/", {"query": "what did I get in 2001?"})
 
         assert status == 200 and body["answer"] == "You have no emails for last year."
         assert body["actions"] == []
@@ -119,7 +119,7 @@ class TestRetrieval:
         email_metadata_col().update_one({"message_id": "<other@x>"}, {"$set": {"read": False}})
         route_as(openai, unread=True)
 
-        status, body = api.post("/ai/ask/", {"query": "anything unread?"})
+        status, body = api.post("/assistant/ask/", {"query": "anything unread?"})
 
         assert {source["subject"] for source in body["sources"]} == {"Daily digest"}
 
@@ -130,7 +130,7 @@ class TestRetrieval:
         other.login(email="intruder@example.com")
         route_as(openai)
 
-        status, body = other.post("/ai/ask/", {"query": "show me everything"})
+        status, body = other.post("/assistant/ask/", {"query": "show me everything"})
 
         assert status == 200 and body["sources"] == []
 
@@ -144,7 +144,7 @@ class TestActions:
             f'[{{"type": "mark_read", "email_id": "{email_id}", "label": "Mark read"}}]\n```'
         )
 
-        status, body = api.post("/ai/ask/", {"query": "mark the budget email read"})
+        status, body = api.post("/assistant/ask/", {"query": "mark the budget email read"})
 
         assert status == 200
         assert body["answer"] == "I'll mark it read.", "the action block is stripped from the reply"
@@ -158,7 +158,7 @@ class TestActions:
         openai.script[MAILBOX] = (
             'Sure.\n```actions\n[{"type": "launch_missiles"}, {"type": "mark_all_read"}]\n```')
 
-        body = api.post("/ai/ask/", {"query": "do it"})[1]
+        body = api.post("/assistant/ask/", {"query": "do it"})[1]
 
         assert [action["type"] for action in body["actions"]] == ["mark_all_read"]
 
@@ -166,7 +166,7 @@ class TestActions:
         route_as(openai)
         openai.script[MAILBOX] = "Done.\n```actions\n{not json\n```"
 
-        status, body = api.post("/ai/ask/", {"query": "do it"})
+        status, body = api.post("/assistant/ask/", {"query": "do it"})
 
         assert status == 200 and body["answer"] == "Done." and body["actions"] == []
 
@@ -175,7 +175,7 @@ class TestActions:
         openai.script[MAILBOX] = (
             'Marking everything read.\n```actions\n[{"type": "mark_all_read"}]\n```')
 
-        body = api.post("/ai/ask/", {"query": "mark everything read"})[1]
+        body = api.post("/assistant/ask/", {"query": "mark everything read"})[1]
 
         assert body["sources"] == []
         assert [action["type"] for action in body["actions"]] == ["mark_all_read"]
@@ -197,7 +197,7 @@ class TestActions:
         openai.script[MAILBOX] = "I will mark the budget email as read."
 
         try:
-            status, body = api.post("/ai/ask/", {"query": "mark the budget email read"})
+            status, body = api.post("/assistant/ask/", {"query": "mark the budget email read"})
             assert status == 200
             assert body["answer"] == "I will mark the budget email as read."
             assert len(body["actions"]) == 1
@@ -221,7 +221,7 @@ class TestPerEmailFeatures:
     def test_a_question_about_one_email_uses_only_that_email(self, api, conversation, openai):
         openai.script[EMAIL_QNA] = "Alice asks about the ebike budget."
 
-        status, body = api.post(f"/ai/ask/{conversation['<proj@x>']}/", {"query": "what does she want?"})
+        status, body = api.post(f"/assistant/email/{conversation['<proj@x>']}/", {"query": "what does she want?"})
 
         assert status == 200 and body["answer"] == "Alice asks about the ebike budget."
         assert body["sources"] == [{"email_id": conversation["<proj@x>"], "subject": "Budget review"}]
@@ -243,7 +243,7 @@ class TestPerEmailFeatures:
 
         openai.script[EMAIL_IMAGES] = "The logo looks great with the blue tone."
 
-        status, body = api.post(f"/ai/ask/{email_id}/", {"query": "how is the logo?"})
+        status, body = api.post(f"/assistant/email/{email_id}/", {"query": "how is the logo?"})
         assert status == 200
         assert "logo looks great" in body["answer"]
 
@@ -252,7 +252,7 @@ class TestPerEmailFeatures:
         assert img_call["model"] == "gpt-4o"
 
     def test_asking_about_a_missing_email_is_a_404(self, api, user):
-        assert api.post("/ai/ask/nope/", {"query": "hi"})[0] == 404
+        assert api.post("/assistant/email/nope/", {"query": "hi"})[0] == 404
 
     def test_instant_replies_are_returned_with_ids(self, api, conversation, openai):
         openai.script[INSTANT_REPLIES] = json.dumps([
@@ -260,29 +260,69 @@ class TestPerEmailFeatures:
             {"label": "Decline", "tone": "negative", "text": "Sorry, I can't."},
         ])
 
-        status, body = api.get(f"/ai/instant-replies/{conversation['<proj@x>']}/")
+        status, body = api.get(f"/assistant/replies/{conversation['<proj@x>']}/")
 
         assert status == 200 and [reply["id"] for reply in body] == ["ir-0", "ir-1"]
         assert body[0]["text"] == "Friday works."
 
     def test_malformed_reply_suggestions_yield_an_empty_list(self, api, conversation, openai):
         openai.script[INSTANT_REPLIES] = "not json at all"
-        status, body = api.get(f"/ai/instant-replies/{conversation['<proj@x>']}/")
+        status, body = api.get(f"/assistant/replies/{conversation['<proj@x>']}/")
         assert status == 200 and body == []
 
     def test_a_short_thread_is_not_summarised(self, api, conversation):
         email_id = conversation["<other@x>"]
         email_metadata_col().update_one(
-            {"_id": __import__("bson").ObjectId(email_id)},
+            {"message_id": "<other@x>"},
             {"$set": {"body_text": "", "preview": ""}},
         )
-        status, body = api.get(f"/ai/thread-summary/{email_id}/")
+        status, body = api.get(f"/assistant/summary/{email_id}/")
+        assert status == 200 and body["summary"] is None and body["reason"] == "too_short"
+
+    def test_long_headers_without_body_still_count_as_too_short(self, api, conversation):
+        email_id = conversation["<other@x>"]
+        email_metadata_col().update_one(
+            {"message_id": "<other@x>"},
+            {
+                "$set": {
+                    "body_text": "",
+                    "preview": "",
+                    "attachment_text": "",
+                    "subject": "x" * 200,
+                },
+            },
+        )
+        status, body = api.get(f"/assistant/summary/{email_id}/")
+        assert status == 200 and body["summary"] is None and body["reason"] == "too_short"
+
+    def test_attachment_only_email_can_be_summarised(self, api, conversation, openai):
+        openai.script[THREAD_SUMMARY] = "Attachment digest with quarterly figures."
+        email_metadata_col().update_one(
+            {"message_id": "<other@x>"},
+            {
+                "$set": {
+                    "body_text": "",
+                    "preview": "",
+                    "attachment_text": "Quarterly revenue and forecast details for the team.",
+                },
+            },
+        )
+        status, body = api.get(f"/assistant/summary/{conversation['<other@x>']}/")
+        assert status == 200 and body.get("reason") is None
+        assert "quarterly" in body["summary"].lower()
+
+    def test_a_short_attachment_is_too_short(self, api, conversation):
+        email_metadata_col().update_one(
+            {"message_id": "<other@x>"},
+            {"$set": {"body_text": "", "preview": "", "attachment_text": "tiny"}},
+        )
+        status, body = api.get(f"/assistant/summary/{conversation['<other@x>']}/")
         assert status == 200 and body["summary"] is None and body["reason"] == "too_short"
 
     def test_a_single_email_with_content_can_be_summarised(self, api, conversation, openai):
         openai.script[THREAD_SUMMARY] = "Digest: daily newsletter round-up."
-        status, body = api.get(f"/ai/thread-summary/{conversation['<other@x>']}/")
-        assert status == 200 and body["reason"] is None and "newsletter" in body["summary"].lower()
+        status, body = api.get(f"/assistant/summary/{conversation['<other@x>']}/")
+        assert status == 200 and body.get("reason") is None and "newsletter" in body["summary"].lower()
 
     def test_a_long_thread_is_summarised_then_cached(self, api, mailbox, inbox, synced, openai):
         inbox("<root@x>", subject="Launch", minutes_ago=40)
@@ -293,11 +333,11 @@ class TestPerEmailFeatures:
         email_id = str(email_metadata_col().find_one({})["_id"])
         openai.script[THREAD_SUMMARY] = "Thread: Launch (3 messages)\n• All agreed"
 
-        status, first = api.get(f"/ai/thread-summary/{email_id}/")
+        status, first = api.get(f"/assistant/summary/{email_id}/")
         assert status == 200 and first["cached"] is False and "All agreed" in first["summary"]
 
         before = len(openai.calls)
-        status, second = api.get(f"/ai/thread-summary/{email_id}/")
+        status, second = api.get(f"/assistant/summary/{email_id}/")
         assert second["cached"] is True and len(openai.calls) == before, "a cached summary must not call the model"
 
     def test_a_new_reply_invalidates_a_cached_summary(self, api, mailbox, inbox, synced, openai):
@@ -307,18 +347,18 @@ class TestPerEmailFeatures:
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
         openai.script[THREAD_SUMMARY] = "First summary"
-        api.get(f"/ai/thread-summary/{email_id}/")
+        api.get(f"/assistant/summary/{email_id}/")
 
         inbox("<r9@x>", body="One more thing", minutes_ago=1, in_reply_to="<root@x>")
         synced(initial_sync=None)
         openai.script[THREAD_SUMMARY] = "Second summary"
 
-        status, body = api.get(f"/ai/thread-summary/{email_id}/")
+        status, body = api.get(f"/assistant/summary/{email_id}/")
         assert body["summary"] == "Second summary" and body["cached"] is False
 
 
 def test_suggested_questions_are_available(api, user):
-    status, body = api.get("/ai/suggested-questions/")
+    status, body = api.get("/assistant/questions/")
     assert status == 200 and len(body) >= 3
 
 
@@ -327,7 +367,7 @@ class TestStreamingResponses:
         route_as(openai)
         openai.script[MAILBOX] = "Here are your emails."
 
-        status, body = api.post("/ai/ask-stream/", {"query": "what came in?"})
+        status, body = api.post("/assistant/stream/", {"query": "what came in?"})
 
         assert status == 200
         assert "event: sources" in body
@@ -339,7 +379,7 @@ class TestStreamingResponses:
         route_as(openai)
         openai.script[MAILBOX] = "Streaming answer."
 
-        status, body = api.post("/ai/ask/", {"query": "what came in?", "stream": True})
+        status, body = api.post("/assistant/ask/", {"query": "what came in?", "stream": True})
 
         assert status == 200
         assert "event: delta" in body
@@ -349,7 +389,7 @@ class TestStreamingResponses:
     def test_composer_generate_stream_yields_tokens(self, api, user, openai):
         openai.script[DRAFT] = "Dear team, please find the project notes."
 
-        status, body = api.post("/compose/generate-stream/", {"context": "send update"})
+        status, body = api.post("/compose/stream/", {"context": "send update"})
 
         assert status == 200
         assert "event: delta" in body
@@ -360,7 +400,7 @@ class TestStreamingResponses:
 class TestDynamicModelTiering:
     def test_routing_uses_fast_model(self, api, conversation, openai):
         route_as(openai)
-        api.post("/ai/ask/", {"query": "hello"})
+        api.post("/assistant/ask/", {"query": "hello"})
 
         router_call = next(call for call in openai.calls if ROUTER in call["system"])
         assert router_call["model"] == "gpt-4o-mini"
@@ -410,7 +450,7 @@ class TestFollowUpTracker:
               body="Want coffee?", minutes_ago=60 * 2)
         synced()
 
-        status, body = api.get("/ai/follow-ups/?days=3")
+        status, body = api.get("/assistant/followups/?days=3")
         assert status == 200
         assert body["count"] == 1
         item = body["follow_ups"][0]

@@ -4,4 +4,7 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-*/
+_dependency_rollback/
+.pytest_cache/
 staticfiles/

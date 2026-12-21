@@ -5,11 +5,16 @@ embedding vectors for the AI assistant. There is no SQL database and no ORM.
 
 ## Running it
 
-```bash
-pip install -r requirements.txt       # add -r requirements-dev.txt for the tests
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 python manage.py check
 python manage.py runserver
 ```
+
+`requirements.txt` pins runtime **and** test dependencies (pytest, mongomock, etc.) so one install is enough for the API and `python -m pytest`.
 
 Configuration comes from `.env` (see `email_assistant/settings.py` for every variable).
 On start-up the server runs idempotent maintenance: it creates indexes, backfills fields

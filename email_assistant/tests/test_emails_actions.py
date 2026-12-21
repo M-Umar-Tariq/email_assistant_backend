@@ -24,26 +24,26 @@ def counts(api):
 
 class TestFlags:
     def test_marking_read_and_starred_updates_the_server_too(self, api, three_emails, imap_server):
-        status, body = api.patch(f"/emails/{three_emails[0]}/update/", {"read": True, "starred": True})
+        status, body = api.patch(f"/emails/update/{three_emails[0]}/", {"read": True, "starred": True})
 
         assert status == 200 and body["read"] and body["starred"]
         assert imap.SEEN in imap_server.flags_of("INBOX", "<m0@x>")
         assert imap.FLAGGED in imap_server.flags_of("INBOX", "<m0@x>")
 
     def test_unstarring_clears_the_server_flag(self, api, three_emails, imap_server):
-        api.patch(f"/emails/{three_emails[0]}/update/", {"starred": True})
-        api.patch(f"/emails/{three_emails[0]}/update/", {"starred": False})
+        api.patch(f"/emails/update/{three_emails[0]}/", {"starred": True})
+        api.patch(f"/emails/update/{three_emails[0]}/", {"starred": False})
         assert imap.FLAGGED not in imap_server.flags_of("INBOX", "<m0@x>")
 
     def test_labels_can_be_replaced(self, api, three_emails):
-        status, body = api.patch(f"/emails/{three_emails[0]}/update/", {"labels": ["Work", "Urgent"]})
+        status, body = api.patch(f"/emails/update/{three_emails[0]}/", {"labels": ["Work", "Urgent"]})
         assert status == 200 and body["labels"] == ["Work", "Urgent"]
 
     def test_an_empty_update_is_rejected(self, api, three_emails):
-        assert api.patch(f"/emails/{three_emails[0]}/update/", {})[0] == 400
+        assert api.patch(f"/emails/update/{three_emails[0]}/", {})[0] == 400
 
     def test_updating_a_missing_email_is_a_404(self, api, user):
-        assert api.patch("/emails/nope/update/", {"read": True})[0] == 404
+        assert api.patch("/emails/update/nope/", {"read": True})[0] == 404
 
     def test_mark_all_read_then_unread(self, api, three_emails):
         assert api.post("/emails/mark-all-read/")[1]["marked"] == 3
@@ -59,7 +59,7 @@ class TestFlags:
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
 
-        api.patch(f"/emails/{email_id}/update/", {"read": True})
+        api.patch(f"/emails/update/{email_id}/", {"read": True})
 
         assert imap.SEEN in imap_server.flags_of("INBOX", "<root@x>")
         assert imap.SEEN in imap_server.flags_of("INBOX", "<reply@x>")
@@ -72,7 +72,7 @@ class TestFolderMoves:
         ("spam", "spam", "[Gmail]/Spam"),
     ])
     def test_moving_updates_both_sides(self, api, three_emails, imap_server, action, expected_state, server_folder):
-        status, _ = api.post(f"/emails/{three_emails[0]}/{action}/")
+        status, _ = api.post(f"/emails/{action}/{three_emails[0]}/")
 
         assert status == 200
         assert state_of(three_emails[0]) == expected_state
@@ -80,13 +80,13 @@ class TestFolderMoves:
         assert imap_server.find("INBOX", "<m0@x>") is None
 
     def test_an_email_is_only_ever_in_one_folder(self, api, three_emails):
-        api.post(f"/emails/{three_emails[0]}/spam/")
+        api.post(f"/emails/spam/{three_emails[0]}/")
         after = counts(api)
         assert after["spam"] == 1 and after["trash"] == 0 and after["inbox_total"] == 2
 
     def test_moving_back_to_the_inbox_restores_it(self, api, three_emails, imap_server):
-        api.post(f"/emails/{three_emails[0]}/trash/")
-        status, _ = api.post(f"/emails/{three_emails[0]}/move-to-inbox/")
+        api.post(f"/emails/trash/{three_emails[0]}/")
+        status, _ = api.post(f"/emails/restore/{three_emails[0]}/")
 
         assert status == 200 and state_of(three_emails[0]) == "inbox"
         assert imap_server.find("INBOX", "<m0@x>") is not None
@@ -96,20 +96,20 @@ class TestFolderMoves:
                                    "subject": "Hello", "body": "Hi"})
         sent_id = str(email_metadata_col().find_one({"state": "sent"})["_id"])
 
-        api.post(f"/emails/{sent_id}/trash/")
+        api.post(f"/emails/trash/{sent_id}/")
         assert state_of(sent_id) == "trashed"
 
-        api.post(f"/emails/{sent_id}/move-to-inbox/")
+        api.post(f"/emails/restore/{sent_id}/")
         assert state_of(sent_id) == "sent", "sent mail must not reappear in the inbox"
 
     def test_moving_a_missing_email_is_a_404(self, api, user):
-        for action in ("archive", "trash", "spam", "move-to-inbox"):
-            assert api.post(f"/emails/nope/{action}/")[0] == 404, action
+        for action in ("archive", "trash", "spam", "restore"):
+            assert api.post(f"/emails/{action}/nope/")[0] == 404, action
 
 
 class TestSnooze:
     def test_snoozing_hides_an_email_until_it_returns(self, api, three_emails):
-        status, _ = api.post(f"/emails/{three_emails[0]}/snooze/", {"hours": 3})
+        status, _ = api.post(f"/emails/snooze/{three_emails[0]}/", {"hours": 3})
 
         assert status == 200
         assert counts(api)["snoozed"] == 1 and counts(api)["inbox_total"] == 2
@@ -119,11 +119,11 @@ class TestSnooze:
 
     @pytest.mark.parametrize("hours", [0, -5, "soon"])
     def test_invalid_snooze_durations_are_rejected(self, api, three_emails, hours):
-        assert api.post(f"/emails/{three_emails[0]}/snooze/", {"hours": hours})[0] == 400
+        assert api.post(f"/emails/snooze/{three_emails[0]}/", {"hours": hours})[0] == 400
 
     def test_moving_an_email_clears_its_snooze(self, api, three_emails):
-        api.post(f"/emails/{three_emails[0]}/snooze/", {"hours": 3})
-        api.post(f"/emails/{three_emails[0]}/archive/")
+        api.post(f"/emails/snooze/{three_emails[0]}/", {"hours": 3})
+        api.post(f"/emails/archive/{three_emails[0]}/")
         assert email_metadata_col().find_one({"_id": three_emails[0]})["snoozed_until"] is None
 
 
@@ -151,7 +151,7 @@ class TestBulkActions:
         api.post("/emails/bulk-archive/", {"email_ids": three_emails})
         assert counts(api)["archive"] == 3
 
-        api.post("/emails/bulk-move-to-inbox/", {"email_ids": three_emails})
+        api.post("/emails/bulk-restore/", {"email_ids": three_emails})
         assert counts(api)["inbox_total"] == 3
 
     def test_a_user_cannot_act_on_another_users_emails(self, api, three_emails, client):
@@ -173,7 +173,7 @@ class TestDeletion:
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
 
-        status, _ = api.post(f"/emails/{email_id}/delete/")
+        status, _ = api.post(f"/emails/delete/{email_id}/")
 
         assert status == 200
         assert email_metadata_col().count_documents({"_id": email_id}) == 0
@@ -186,7 +186,7 @@ class TestDeletion:
         assert status == 200 and body["deleted"] == 3
         assert email_metadata_col().count_documents({}) == 0
         assert email_bodies_col().count_documents({}) == 0
-        assert api.get("/mailboxes/")[1][0]["id"] == mailbox["id"]
+        assert api.get("/mailboxes/list/")[1][0]["id"] == mailbox["id"]
 
     def test_deleting_a_missing_email_is_a_404(self, api, user):
-        assert api.post("/emails/nope/delete/")[0] == 404
+        assert api.post("/emails/delete/nope/")[0] == 404

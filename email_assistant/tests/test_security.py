@@ -17,7 +17,7 @@ def victim(api, mailbox, inbox, synced, user):
           attachments=[("payroll.txt", b"secret numbers", "text/plain")])
     synced()
     email = email_metadata_col().find_one({})
-    status, created = api.post("/calendar/", {"title": "Private 1:1",
+    status, created = api.post("/calendar/meetings/", {"title": "Private 1:1",
                                               "start": "2026-12-01T10:00:00Z",
                                               "end": "2026-12-01T11:00:00Z"})
     assert status == 201
@@ -40,31 +40,31 @@ class TestCrossUserAccess:
     """Knowing another user's id must not grant any access to it."""
 
     def test_another_users_email_cannot_be_read(self, attacker, victim):
-        status, body = attacker.get(f"/emails/{victim['email_id']}/")
+        status, body = attacker.get(f"/emails/detail/{victim['email_id']}/")
         assert status == 404
         assert "Confidential" not in str(body)
 
     def test_another_users_email_does_not_appear_in_any_listing(self, attacker, victim):
         for folder in ("inbox", "sent", "trash", "archive", "spam", "star", "snoozed"):
-            assert attacker.get("/emails/", folder=folder)[1]["total"] == 0, folder
-        assert attacker.get("/emails/", keywords="Confidential")[1]["total"] == 0
-        assert attacker.get("/emails/with-meetings/")[1]["total"] == 0
+            assert attacker.get("/emails/list/", folder=folder)[1]["total"] == 0, folder
+        assert attacker.get("/emails/list/", keywords="Confidential")[1]["total"] == 0
+        assert attacker.get("/calendar/emails/")[1]["total"] == 0
 
     def test_another_users_attachment_cannot_be_downloaded(self, attacker, victim):
-        status, _ = attacker.get(f"/emails/{victim['email_id']}/attachments/0/download/")
+        status, _ = attacker.get(f"/emails/attachment/{victim['email_id']}/0/")
         assert status == 404
 
-    @pytest.mark.parametrize("action", ["archive", "trash", "spam", "move-to-inbox", "delete"])
+    @pytest.mark.parametrize("action", ["archive", "trash", "spam", "restore", "delete"])
     def test_another_users_email_cannot_be_moved_or_deleted(self, attacker, victim, action):
-        assert attacker.post(f"/emails/{victim['email_id']}/{action}/")[0] == 404
+        assert attacker.post(f"/emails/{action}/{victim['email_id']}/")[0] == 404
         assert email_metadata_col().find_one({"_id": victim["email_id"]})["state"] == "inbox"
 
     def test_another_users_email_cannot_be_flagged(self, attacker, victim):
-        assert attacker.patch(f"/emails/{victim['email_id']}/update/", {"read": True})[0] == 404
+        assert attacker.patch(f"/emails/update/{victim['email_id']}/", {"read": True})[0] == 404
         assert email_metadata_col().find_one({"_id": victim["email_id"]})["read"] is False
 
     def test_another_users_email_cannot_be_snoozed(self, attacker, victim):
-        assert attacker.post(f"/emails/{victim['email_id']}/snooze/", {"hours": 5})[0] == 404
+        assert attacker.post(f"/emails/snooze/{victim['email_id']}/", {"hours": 5})[0] == 404
 
     def test_bulk_actions_silently_skip_other_users_emails(self, attacker, victim):
         status, body = attacker.post("/emails/bulk-trash/", {"email_ids": [victim["email_id"]]})
@@ -81,20 +81,20 @@ class TestCrossUserAccess:
         assert email_metadata_col().find_one({"_id": victim["email_id"]})["read"] is False
 
     def test_another_users_email_cannot_be_replied_to_or_forwarded(self, attacker, victim, smtp):
-        assert attacker.post(f"/emails/{victim['email_id']}/reply/", {"body": "hi"})[0] == 400
-        assert attacker.post(f"/emails/{victim['email_id']}/forward/",
+        assert attacker.post(f"/emails/reply/{victim['email_id']}/", {"body": "hi"})[0] == 400
+        assert attacker.post(f"/emails/forward/{victim['email_id']}/",
                              {"to": ["x@example.com"]})[0] == 400
         assert smtp.sent == []
 
     def test_another_users_mailbox_cannot_be_read_edited_or_removed(self, attacker, victim):
-        assert attacker.get(f"/mailboxes/{victim['mailbox_id']}/")[0] == 404
-        assert attacker.patch(f"/mailboxes/{victim['mailbox_id']}/", {"name": "stolen"})[0] == 404
-        assert attacker.delete(f"/mailboxes/{victim['mailbox_id']}/")[0] == 404
+        assert attacker.get(f"/mailboxes/detail/{victim['mailbox_id']}/")[0] == 404
+        assert attacker.patch(f"/mailboxes/detail/{victim['mailbox_id']}/", {"name": "stolen"})[0] == 404
+        assert attacker.delete(f"/mailboxes/detail/{victim['mailbox_id']}/")[0] == 404
         assert mailboxes_col().count_documents({"_id": __import__("bson").ObjectId(victim["mailbox_id"])}) == 1
 
     def test_another_users_mailbox_cannot_be_synced_or_stopped(self, attacker, victim):
-        assert attacker.post(f"/mailboxes/{victim['mailbox_id']}/sync/", {})[0] == 404
-        assert attacker.post(f"/mailboxes/{victim['mailbox_id']}/stop-sync/")[0] == 404
+        assert attacker.post(f"/mailboxes/sync/{victim['mailbox_id']}/", {})[0] == 404
+        assert attacker.post(f"/mailboxes/stop-sync/{victim['mailbox_id']}/")[0] == 404
 
     def test_another_users_mailbox_cannot_be_used_to_send(self, attacker, victim, smtp):
         status, body = attacker.post("/emails/send/", {
@@ -104,19 +104,19 @@ class TestCrossUserAccess:
         assert smtp.sent == []
 
     def test_another_users_meeting_cannot_be_read_edited_or_removed(self, attacker, victim):
-        assert attacker.get("/calendar/")[1]["meetings"] == []
-        assert attacker.patch(f"/calendar/{victim['meeting_id']}/", {"title": "stolen"})[0] == 404
-        assert attacker.delete(f"/calendar/{victim['meeting_id']}/")[0] == 404
+        assert attacker.get("/calendar/meetings/")[1]["meetings"] == []
+        assert attacker.patch(f"/calendar/meeting/{victim['meeting_id']}/", {"title": "stolen"})[0] == 404
+        assert attacker.delete(f"/calendar/meeting/{victim['meeting_id']}/")[0] == 404
         assert meetings_col().find_one({"_id": victim["meeting_id"]})["title"] == "Private 1:1"
 
     def test_another_users_email_cannot_be_turned_into_a_meeting(self, attacker, victim):
-        assert attacker.post(f"/emails/{victim['email_id']}/add-meeting/")[0] == 404
-        assert attacker.post(f"/emails/{victim['email_id']}/dismiss-meeting/")[0] == 404
+        assert attacker.post(f"/calendar/add/{victim['email_id']}/")[0] == 404
+        assert attacker.post(f"/calendar/dismiss/{victim['email_id']}/")[0] == 404
 
     def test_another_users_email_cannot_be_asked_about(self, attacker, victim):
-        assert attacker.post(f"/ai/ask/{victim['email_id']}/", {"query": "what is this?"})[0] == 404
-        assert attacker.get(f"/ai/instant-replies/{victim['email_id']}/")[0] == 404
-        assert attacker.get(f"/ai/thread-summary/{victim['email_id']}/")[0] == 404
+        assert attacker.post(f"/assistant/email/{victim['email_id']}/", {"query": "what is this?"})[0] == 404
+        assert attacker.get(f"/assistant/replies/{victim['email_id']}/")[0] == 404
+        assert attacker.get(f"/assistant/summary/{victim['email_id']}/")[0] == 404
 
     def test_the_assistant_never_cites_another_users_email(self, attacker, victim, openai):
         import json
@@ -125,20 +125,20 @@ class TestCrossUserAccess:
 
         openai.script[ROUTER] = json.dumps(
             {"intent": "email", "plan": {"mode": "recent", "limit": 50}})
-        status, body = attacker.post("/ai/ask/", {"query": "show me everything in my mailbox"})
+        status, body = attacker.post("/assistant/ask/", {"query": "show me everything in my mailbox"})
         assert status == 200 and body["sources"] == []
 
     def test_an_approved_action_cannot_reach_another_users_email(self, attacker, victim):
-        status, result = attacker.post("/agent/execute/",
+        status, result = attacker.post("/assistant/execute/",
                                        {"type": "trash_email", "email_ids": [victim["email_id"]]})
         assert status == 200 and result["status"] == "failed"
         assert email_metadata_col().find_one({"_id": victim["email_id"]})["state"] == "inbox"
 
     def test_settings_are_not_shared_between_users(self, api, attacker, victim):
-        api.patch("/settings/", {"occupation": "Chief Executive"})
-        assert attacker.get("/settings/")[1]["occupation"] == ""
-        attacker.patch("/settings/", {"occupation": "Intern"})
-        assert api.get("/settings/")[1]["occupation"] == "Chief Executive"
+        api.patch("/settings/view/", {"occupation": "Chief Executive"})
+        assert attacker.get("/settings/view/")[1]["occupation"] == ""
+        attacker.patch("/settings/view/", {"occupation": "Intern"})
+        assert api.get("/settings/view/")[1]["occupation"] == "Chief Executive"
 
     def test_contacts_are_scoped_to_the_caller(self, attacker, victim):
         assert attacker.get("/compose/contact/", email="boss@example.com")[0] == 404
@@ -146,13 +146,13 @@ class TestCrossUserAccess:
     def test_counters_and_dashboards_show_nothing_of_another_user(self, attacker, victim):
         assert attacker.get("/emails/stats/")[1]["grand_total"] == 0
         assert attacker.get("/emails/folder-counts/")[1]["inbox_total"] == 0
-        assert attacker.get("/emails/unique-senders/")[1]["unique_senders_count"] == 0
-        assert attacker.get("/briefing/")[1]["stats"]["unread_total"] == 0
-        assert attacker.get("/analytics/metrics/")[1]["total_emails"] == 0
-        assert attacker.get("/agent/suggestions/")[1] == []
+        assert attacker.get("/emails/senders/")[1]["unique_senders_count"] == 0
+        assert attacker.get("/insights/briefing/")[1]["stats"]["unread_total"] == 0
+        assert attacker.get("/insights/metrics/")[1]["total_emails"] == 0
+        assert attacker.get("/assistant/suggestions/")[1] == []
 
     def test_deleting_an_account_leaves_other_users_untouched(self, attacker, victim):
-        attacker.post("/auth/delete-account/")
+        attacker.post("/authentication/delete-account/")
         assert email_metadata_col().count_documents({"_id": victim["email_id"]}) == 1
         assert user_settings_col().count_documents({"user_id": victim["user_id"]}) == 1
 
@@ -164,7 +164,7 @@ class TestDatabaseOperatorInjection:
 
     @pytest.mark.parametrize("payload", OPERATORS)
     def test_login_cannot_be_bypassed_with_an_operator(self, api, user, payload):
-        status, _ = api.post("/auth/login/", {"email": payload, "password": payload})
+        status, _ = api.post("/authentication/login/", {"email": payload, "password": payload})
         assert status == 400, "an operator object must be refused as an email address"
 
     @pytest.mark.parametrize("payload", OPERATORS)
@@ -172,7 +172,7 @@ class TestDatabaseOperatorInjection:
         inbox("<a@x>", subject="Visible", minutes_ago=5)
         synced()
         for field in ("keywords", "from_email", "subject", "label"):
-            status, body = api.get("/emails/", **{field: str(payload)})
+            status, body = api.get("/emails/list/", **{field: str(payload)})
             assert status == 200 and body["total"] == 0, f"{field} matched with {payload}"
 
     @pytest.mark.parametrize("payload", OPERATORS)
@@ -182,7 +182,7 @@ class TestDatabaseOperatorInjection:
         inbox("<b@x>", minutes_ago=6)
         synced()
         for field in ("label", "from_email", "subject", "keywords", "folder", "mailbox_id"):
-            status, result = api.post("/agent/execute/", {"type": "trash_email", field: payload})
+            status, result = api.post("/assistant/execute/", {"type": "trash_email", field: payload})
             assert status == 200
             assert result["status"] == "failed", f"{field}={payload} selected emails"
         assert email_metadata_col().count_documents({"state": "trashed"}) == 0
@@ -197,9 +197,9 @@ class TestDatabaseOperatorInjection:
     def test_a_regular_expression_in_a_filter_is_matched_literally(self, api, mailbox, inbox, synced):
         inbox("<a@x>", subject="Quarterly report", minutes_ago=5)
         synced()
-        assert api.get("/emails/", subject=".*")[1]["total"] == 0
-        assert api.get("/emails/", keywords="(")[1]["total"] == 0
-        assert api.get("/emails/", from_email="^.*$")[1]["total"] == 0
+        assert api.get("/emails/list/", subject=".*")[1]["total"] == 0
+        assert api.get("/emails/list/", keywords="(")[1]["total"] == 0
+        assert api.get("/emails/list/", from_email="^.*$")[1]["total"] == 0
 
 
 class TestHeaderAndContentSafety:
@@ -215,7 +215,7 @@ class TestHeaderAndContentSafety:
             {"$set": {"filename": 'in"voice\r\nX-Injected: yes.txt'}},
         )
 
-        response = api._client.get(f"/api/emails/{email_id}/attachments/0/download/",
+        response = api._client.get(f"/api/emails/attachment/{email_id}/0/",
                                    HTTP_AUTHORIZATION=f"Bearer {api.token}")
 
         assert response.status_code == 200
@@ -228,16 +228,16 @@ class TestHeaderAndContentSafety:
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
 
-        status, body = api.get(f"/emails/{email_id}/")
+        status, body = api.get(f"/emails/detail/{email_id}/")
 
         assert status == 200
         assert body["body_is_html"] is True
         assert "<script>" in body["body"], "the body is data, returned verbatim"
         assert "application/json" in api._client.get(
-            f"/api/emails/{email_id}/", HTTP_AUTHORIZATION=f"Bearer {api.token}")["Content-Type"]
+            f"/api/emails/detail/{email_id}/", HTTP_AUTHORIZATION=f"Bearer {api.token}")["Content-Type"]
 
     def test_a_password_is_never_returned_or_logged_back(self, api, user):
-        status, body = api.post("/mailboxes/", {
+        status, body = api.post("/mailboxes/list/", {
             "name": "Work", "email": "me@example.com", "username": "me@example.com",
             "password": MAILBOX_PASSWORD, "imap_host": "imap.example.com", "imap_port": 993,
             "smtp_host": "smtp.example.com", "smtp_port": 587,
@@ -247,11 +247,11 @@ class TestHeaderAndContentSafety:
         assert "password" not in body and "encrypted_password" not in body
 
     def test_a_user_record_never_exposes_the_password_hash(self, api, user):
-        assert "password_hash" not in str(api.get("/auth/me/")[1])
+        assert "password_hash" not in str(api.get("/authentication/me/")[1])
 
     def test_admin_listings_never_expose_password_hashes(self, api, user, client):
         from database.db import users_col
 
         users_col().update_one({"email": "user@example.com"}, {"$set": {"is_admin": True}})
-        for path in ("/admin/users/", "/admin/stats/", "/admin/mailboxes/"):
+        for path in ("/administration/users/", "/administration/stats/", "/administration/mailboxes/"):
             assert "password_hash" not in str(api.get(path)[1]), path

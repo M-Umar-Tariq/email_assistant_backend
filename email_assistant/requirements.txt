@@ -1,18 +1,98 @@
-Django>=4.2,<5.0
-djangorestframework>=3.14,<3.16
-django-cors-headers>=4.3
-pymongo>=4.6,<5
-python-dotenv>=1.0
-PyJWT>=2.8
-cryptography>=42.0
+# Smart Mail AI backend — runtime + test suite (Python 3.12)
+# Install: python -m pip install -r requirements.txt
 
-imapclient>=3.0
+# --- Django and REST Framework ---
+asgiref==3.14.0
+Django==4.2.30
+django-cors-headers==4.9.0
+djangorestframework==3.15.2
+sqlparse==0.6.1
 
-qdrant-client>=1.7
-openai>=1.12
-cohere>=5.0
-tiktoken>=0.6
+# --- Database and vector storage ---
+dnspython==2.9.2
+grpcio==1.86.1
+numpy==2.5.5
+portalocker==4.5.0
+protobuf==7.37.1
+pymongo==4.20.3
+qdrant-client==1.20.1
 
-PyMuPDF>=1.24
-python-docx>=1.1
-openpyxl>=3.1
+# --- Authentication and security ---
+cffi==2.1.1
+cryptography==51.0.1
+pycparser==3.12
+PyJWT==2.15.1
+
+# --- Email integrations ---
+IMAPClient==4.3.0
+
+# --- AI and LLM integrations ---
+annotated-types==0.8.0
+cohere==7.4.0
+fastavro==1.14.0
+flatbuffers==26.12.11
+huggingface_hub==2.8.0
+jiter==0.21.0
+onnxruntime==1.32.0
+openai==3.74.1
+pydantic==2.14.4
+pydantic_core==2.50.5
+tiktoken==0.14.0
+tokenizers==0.23.3
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+
+# --- Document processing ---
+et_xmlfile==2.0.0
+lxml==6.2.1
+openpyxl==3.1.5
+pymupdf==2.3
+pymupdf4llm==2.3
+pymupdf_layout==2.3
+python-docx==1.2.0
+
+# --- HTTP and networking ---
+anyio==4.16.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+h11==0.16.0
+h2==4.4.1
+hf-xet==1.8.2
+hpack==4.2.0
+httpcore==1.0.9
+httpcore2==2.18.1
+httpx==0.29.0
+httpx2==2.18.1
+hyperframe==6.2.0
+idna==3.22
+requests==2.34.2
+sniffio==1.3.1
+truststore==0.10.5
+types-requests==2.33.0.20261030
+urllib3==2.8.1
+
+# --- Testing (in-memory MongoDB, pytest) ---
+iniconfig==2.3.1
+mongomock==4.3.0
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+pytest-django==4.14.0
+pytest-mock==3.17.0
+pytz==2026.6
+sentinels==1.1.1
+
+# --- Configuration and utilities ---
+click==8.5.1
+colorama==0.4.6
+filelock==4.7.0
+fsspec==2026.9.0
+networkx==3.7
+packaging==26.4
+psutil==7.2.2
+python-dotenv==1.2.4
+PyYAML==6.0.5
+regex==2026.12.19
+tabulate==0.10.0
+tqdm==4.70.2
+tzdata==2026.6

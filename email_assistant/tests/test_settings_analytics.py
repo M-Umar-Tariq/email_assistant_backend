@@ -11,26 +11,26 @@ from .prompt_match import BRIEFING, DRAFT, LABEL_BATCH, REWRITE
 
 class TestSettings:
     def test_defaults_are_created_on_first_read(self, api, user):
-        status, body = api.get("/settings/")
+        status, body = api.get("/settings/view/")
 
         assert status == 200
         assert body["auto_labeling"] is True and body["ai_label_rules"] == []
         assert body["onboarding_completed"] is False
 
     def test_settings_can_be_updated(self, api, user):
-        status, body = api.patch("/settings/", {"occupation": "Engineer", "daily_briefing": False,
+        status, body = api.patch("/settings/view/", {"occupation": "Engineer", "daily_briefing": False,
                                                 "sync_range_months": 6})
 
         assert status == 200
         assert body["occupation"] == "Engineer" and body["daily_briefing"] is False
-        assert api.get("/settings/")[1]["sync_range_months"] == 6
+        assert api.get("/settings/view/")[1]["sync_range_months"] == 6
 
     def test_label_rules_are_deduplicated_and_capped(self, api, user):
         rules = [{"name": "Work", "instruction": "work things"},
                  {"name": "work", "instruction": "duplicate"},
                  {"name": "", "instruction": "nameless"}]
 
-        body = api.patch("/settings/", {"ai_label_rules": rules})[1]
+        body = api.patch("/settings/view/", {"ai_label_rules": rules})[1]
 
         assert [rule["name"] for rule in body["ai_label_rules"]] == ["Work"]
 
@@ -38,21 +38,21 @@ class TestSettings:
         {"sync_range_months": 0}, {"sync_range_months": 500}, {"daily_briefing": "yes please"},
     ])
     def test_invalid_settings_are_rejected(self, api, user, payload):
-        assert api.patch("/settings/", payload)[0] == 400
+        assert api.patch("/settings/view/", payload)[0] == 400
 
     def test_settings_are_private_to_each_user(self, api, user, client):
         from .conftest import ApiClient
 
-        api.patch("/settings/", {"occupation": "Engineer"})
+        api.patch("/settings/view/", {"occupation": "Engineer"})
         other = ApiClient(client)
         other.login(email="other@example.com")
 
-        assert other.get("/settings/")[1]["occupation"] == ""
+        assert other.get("/settings/view/")[1]["occupation"] == ""
 
 
 class TestLabelling:
     def test_labels_are_applied_during_sync_from_the_users_rules(self, api, mailbox, inbox, synced, openai):
-        api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
+        api.patch("/settings/view/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
         openai.script[LABEL_BATCH] = '[["Finance"]]'
         inbox("<inv@x>", subject="Invoice 1", minutes_ago=5)
 
@@ -61,7 +61,7 @@ class TestLabelling:
         assert email_metadata_col().find_one({})["labels"] == ["Finance"]
 
     def test_labels_the_model_invents_are_ignored(self, api, mailbox, inbox, synced, openai):
-        api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
+        api.patch("/settings/view/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
         openai.script[LABEL_BATCH] = '[["Finance", "MadeUp"]]'
         inbox("<inv@x>", minutes_ago=5)
 
@@ -70,7 +70,7 @@ class TestLabelling:
         assert email_metadata_col().find_one({})["labels"] == ["Finance"]
 
     def test_no_labels_are_applied_when_the_feature_is_off(self, api, mailbox, inbox, synced, openai):
-        api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}],
+        api.patch("/settings/view/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}],
                                  "auto_labeling": False})
         openai.script[LABEL_BATCH] = '[["Finance"]]'
         inbox("<inv@x>", minutes_ago=5)
@@ -80,7 +80,7 @@ class TestLabelling:
         assert email_metadata_col().find_one({})["labels"] == []
 
     def test_relabelling_reports_how_many_emails_it_will_process(self, api, mailbox, inbox, synced, openai):
-        api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
+        api.patch("/settings/view/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
         for index in range(2):
             inbox(f"<m{index}@x>", minutes_ago=index + 1)
         synced()
@@ -103,7 +103,7 @@ class TestBriefing:
         synced()
         email_metadata_col().update_one({"message_id": "<a@x>"}, {"$set": {"priority": "high"}})
 
-        status, body = api.get("/briefing/")
+        status, body = api.get("/insights/briefing/")
 
         assert status == 200
         assert body["stats"]["unread_total"] == 1
@@ -128,12 +128,12 @@ class TestBriefing:
 
         monkeypatch.setattr(calendar_services, "datetime", PatchedDatetime)
 
-        api.post("/calendar/", {"title": "Earlier", "start": (anchor - timedelta(hours=3)).isoformat(),
+        api.post("/calendar/meetings/", {"title": "Earlier", "start": (anchor - timedelta(hours=3)).isoformat(),
                                 "end": (anchor - timedelta(hours=2)).isoformat()})
-        api.post("/calendar/", {"title": "Later", "start": (anchor + timedelta(hours=2)).isoformat(),
+        api.post("/calendar/meetings/", {"title": "Later", "start": (anchor + timedelta(hours=2)).isoformat(),
                                 "end": (anchor + timedelta(hours=3)).isoformat()})
 
-        stats = api.get("/briefing/")[1]["stats"]
+        stats = api.get("/insights/briefing/")[1]["stats"]
 
         assert stats["meetings_today_count"] == 1
         assert stats["next_meeting"]["title"] == "Later"
@@ -144,14 +144,14 @@ class TestBriefing:
         openai.script[BRIEFING] = json.dumps(
             {"summaries": [{"index": 0, "summary": "• Alice sent the budget"}]})
 
-        status, body = api.get("/briefing/ai/")
+        status, body = api.get("/insights/ai-briefing/")
 
         assert status == 200
         assert body["briefing"][0]["summary"] == "• Alice sent the budget"
         assert body["briefing"][0]["today_count"] == 1
 
     def test_the_ai_briefing_says_so_when_there_is_no_mail(self, api, mailbox):
-        status, body = api.get("/briefing/ai/")
+        status, body = api.get("/insights/ai-briefing/")
         assert status == 200 and body["briefing"][0]["summary"] == "No emails received today."
 
 
@@ -165,41 +165,41 @@ class TestAnalytics:
         return api
 
     def test_the_overview_compares_with_the_previous_period(self, history):
-        status, body = history.get("/analytics/overview/", days=7)
+        status, body = history.get("/insights/overview/", days=7)
         assert status == 200 and body["total_received"] == 2 and body["period_days"] == 7
 
     def test_volume_returns_one_point_per_day(self, history):
-        status, body = history.get("/analytics/volume/", days=7)
+        status, body = history.get("/insights/volume/", days=7)
         assert status == 200 and len(body) == 7 and sum(day["received"] for day in body) == 2
 
     def test_top_senders_are_ranked(self, history):
-        status, body = history.get("/analytics/top-senders/")
+        status, body = history.get("/insights/senders/")
         assert status == 200 and body[0]["email"] == "alice@example.com" and body[0]["count"] == 2
 
     def test_metrics_cover_totals_and_contacts(self, history):
-        status, body = history.get("/analytics/metrics/")
+        status, body = history.get("/insights/metrics/")
         assert status == 200 and body["total_emails"] == 3 and body["active_contacts"] == 1
 
     def test_sent_mail_is_not_counted_as_received(self, history, mailbox, smtp):
         history.post("/emails/send/", {"mailbox_id": mailbox["id"], "to": ["x@example.com"],
                                        "subject": "Hi", "body": "Hello"})
 
-        assert history.get("/analytics/overview/", days=7)[1]["total_received"] == 2
+        assert history.get("/insights/overview/", days=7)[1]["total_received"] == 2
 
     def test_categories_only_count_the_users_own_labels(self, history):
         email_metadata_col().update_one({"message_id": "<today1@x>"}, {"$set": {"labels": ["Finance", "Ghost"]}})
-        history.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
+        history.patch("/settings/view/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
 
-        status, body = history.get("/analytics/categories/", days=7)
+        status, body = history.get("/insights/categories/", days=7)
 
         assert status == 200 and body == [{"name": "Finance", "value": 1}]
 
     @pytest.mark.parametrize("path", ["overview", "volume", "categories", "metrics"])
     def test_a_bad_day_count_is_rejected(self, history, path):
-        assert history.get(f"/analytics/{path}/", days="lots")[0] == 400
+        assert history.get(f"/insights/{path}/", days="lots")[0] == 400
 
     def test_a_bad_sender_limit_is_rejected(self, history):
-        assert history.get("/analytics/top-senders/", limit="many")[0] == 400
+        assert history.get("/insights/senders/", limit="many")[0] == 400
 
 
 class TestComposeHelpers:
@@ -237,18 +237,18 @@ class TestComposeHelpers:
 
 class TestFeedback:
     def test_feedback_is_accepted(self, api, user):
-        status, body = api.post("/feedback/", {"message": "Love the app", "category": "idea"})
+        status, body = api.post("/feedback/submit/", {"message": "Love the app", "category": "idea"})
         assert status == 201 and body["status"] == "received"
 
     def test_an_unknown_category_falls_back_to_general(self, api, user):
         from database.db import feedback_col
 
-        api.post("/feedback/", {"message": "Hello", "category": "nonsense"})
+        api.post("/feedback/submit/", {"message": "Hello", "category": "nonsense"})
         assert feedback_col().find_one({})["category"] == "general"
 
     @pytest.mark.parametrize("message", ["", "   ", "x" * 9000])
     def test_invalid_messages_are_rejected(self, api, user, message):
-        assert api.post("/feedback/", {"message": message})[0] == 400
+        assert api.post("/feedback/submit/", {"message": message})[0] == 400
 
 
 class TestAutomaticSyncSetting:
@@ -258,34 +258,34 @@ class TestAutomaticSyncSetting:
         from api.controllers.settings.services import (AUTO_SYNC_CHOICES,
                                                        DEFAULT_AUTO_SYNC_MINUTES)
 
-        body = api.get("/settings/")[1]
+        body = api.get("/settings/view/")[1]
 
         assert body["auto_sync_minutes"] == DEFAULT_AUTO_SYNC_MINUTES
         assert body["auto_sync_minutes"] in AUTO_SYNC_CHOICES
 
     def test_the_user_can_choose_a_different_interval(self, api, user):
-        status, body = api.patch("/settings/", {"auto_sync_minutes": 60})
+        status, body = api.patch("/settings/view/", {"auto_sync_minutes": 60})
 
         assert status == 200 and body["auto_sync_minutes"] == 60
-        assert api.get("/settings/")[1]["auto_sync_minutes"] == 60
+        assert api.get("/settings/view/")[1]["auto_sync_minutes"] == 60
 
     def test_the_user_can_switch_it_off(self, api, user):
-        status, body = api.patch("/settings/", {"auto_sync_minutes": 0})
+        status, body = api.patch("/settings/view/", {"auto_sync_minutes": 0})
 
         assert status == 200 and body["auto_sync_minutes"] == 0
 
     @pytest.mark.parametrize("value", [1, 3, 7, -5, 99999, "soon", None])
     def test_an_interval_nobody_can_pick_is_refused(self, api, user, value):
-        status, body = api.patch("/settings/", {"auto_sync_minutes": value})
+        status, body = api.patch("/settings/view/", {"auto_sync_minutes": value})
 
         assert status == 400, f"{value} should not be accepted"
         assert "error" in body
 
     def test_changing_it_leaves_the_other_settings_alone(self, api, user):
-        api.patch("/settings/", {"occupation": "Finance lead"})
+        api.patch("/settings/view/", {"occupation": "Finance lead"})
 
-        api.patch("/settings/", {"auto_sync_minutes": 30})
+        api.patch("/settings/view/", {"auto_sync_minutes": 30})
 
-        body = api.get("/settings/")[1]
+        body = api.get("/settings/view/")[1]
         assert body["occupation"] == "Finance lead"
         assert body["auto_sync_minutes"] == 30

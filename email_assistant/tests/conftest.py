@@ -117,8 +117,20 @@ def _wire_fakes():
     smtp_module.smtplib.SMTP_SSL = FakeSMTP
 
     db.ensure_qdrant_collection()
+    db.ensure_indexes()
     yield
     qdrant.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fast_password_hashers():
+    """PBKDF2 on every test registration dominates runtime; MD5 is test-only."""
+    from django.test import override_settings
+
+    with override_settings(
+        PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+    ):
+        yield
 
 
 @pytest.fixture
@@ -162,7 +174,6 @@ def clean_state(_wire_fakes, openai, cohere, imap_server, smtp):
     if qdrant.collection_exists(collection):
         qdrant.delete_collection(collection)
     db.ensure_qdrant_collection()
-    db.ensure_indexes()
     yield
 
 
@@ -266,10 +277,45 @@ class ApiClient:
     def delete(self, path):
         return self.request("DELETE", path)
 
-    def login(self, email="user@example.com", password="password123", name="Test User"):
-        status, body = self.post("/auth/register/", {"email": email, "password": password, "name": name})
+    def login(
+        self,
+        email="user@example.com",
+        password="password123",
+        name="Test User",
+    ):
+        self.token = None
+
+        status, body = self.post(
+            "/authentication/register/",
+            {
+                "email": email,
+                "password": password,
+                "name": name,
+            },
+        )
+
         if status != 201:
-            status, body = self.post("/auth/login/", {"email": email, "password": password})
+            status, body = self.post(
+                "/authentication/login/",
+                {
+                    "email": email,
+                    "password": password,
+                },
+            )
+
+        assert status in (200, 201), (
+            f"Authentication failed: HTTP {status}, body={body!r}"
+        )
+        assert isinstance(body, dict), (
+            f"Authentication did not return a JSON object: {body!r}"
+        )
+        assert "access_token" in body, (
+            f"Authentication response missing access_token: {body!r}"
+        )
+        assert "user" in body, (
+            f"Authentication response missing user: {body!r}"
+        )
+
         self.token = body["access_token"]
         return body["user"]
 
@@ -287,7 +333,7 @@ def user(api):
 @pytest.fixture
 def mailbox(api, user):
     """A connected IMAP mailbox (credentials verified against the fake server)."""
-    status, body = api.post("/mailboxes/", {
+    status, body = api.post("/mailboxes/list/", {
         "name": "Work",
         "email": "me@example.com",
         "username": "me@example.com",
@@ -320,13 +366,19 @@ def inbox(imap_server, now):
 
 @pytest.fixture
 def synced(api, mailbox, inbox):
-    """Sync whatever has been delivered to the fake INBOX, with everything imported."""
+    """Sync whatever has been delivered to the fake INBOX."""
 
     def run(initial_sync="all", limit=None):
         payload = {"initial_sync": initial_sync}
+
         if limit:
             payload["limit"] = limit
-        status, body = api.post(f"/mailboxes/{mailbox['id']}/sync/", payload)
+
+        status, body = api.post(
+            f"/mailboxes/sync/{mailbox['id']}/",
+            payload,
+        )
+
         assert status == 200, body
         return body
 

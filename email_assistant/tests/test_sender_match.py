@@ -12,4 +12,4 @@ def test_brand_tokens_skip_generic_consumer_mail():
 def test_domain_filter_matches_subaddresses():
     clause = sender_filter_clause("shop.com")
     assert clause is not None
-    assert "@shop.com$" in clause["from_email"]["$regex"]
+    assert "@shop\\.com$" in clause["from_email"]["$regex"]
