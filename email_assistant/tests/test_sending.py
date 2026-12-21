@@ -37,10 +37,10 @@ class TestSend:
         api.post("/emails/send/", {"mailbox_id": mailbox["id"], "to": ["bob@example.com"],
                                    "subject": "Hi", "body": "Hello"})
 
-        status, body = api.get("/emails/", folder="sent")
+        status, body = api.get("/emails/list/", folder="sent")
         assert status == 200 and body["total"] == 1
         assert body["emails"][0]["state"] == "sent" and body["emails"][0]["read"] is True
-        assert api.get("/emails/")[1]["total"] == 0, "sent mail must not show up in the inbox"
+        assert api.get("/emails/list/")[1]["total"] == 0, "sent mail must not show up in the inbox"
 
     def test_a_copy_is_filed_on_the_imap_server(self, api, mailbox, smtp, imap_server):
         api.post("/emails/send/", {"mailbox_id": mailbox["id"], "to": ["bob@example.com"],
@@ -83,7 +83,7 @@ class TestSend:
 
 class TestReply:
     def test_replying_goes_to_the_sender_and_threads_correctly(self, api, mailbox, received_email, smtp):
-        status, body = api.post(f"/emails/{received_email}/reply/", {"body": "Looks good to me."})
+        status, body = api.post(f"/emails/reply/{received_email}/", {"body": "Looks good to me."})
 
         assert status == 201
         msg = smtp.sent[-1]
@@ -95,15 +95,15 @@ class TestReply:
         assert body["sent_reply"]["body"] == "Looks good to me."
 
     def test_the_reply_is_recorded_on_the_conversation(self, api, received_email, smtp):
-        api.post(f"/emails/{received_email}/reply/", {"body": "Thanks"})
+        api.post(f"/emails/reply/{received_email}/", {"body": "Thanks"})
 
-        status, email = api.get(f"/emails/{received_email}/")
+        status, email = api.get(f"/emails/detail/{received_email}/")
         assert status == 200
         assert len(email["sent_replies"]) == 1
         assert email["replied_at"] and email["read"] is True
 
     def test_replying_marks_the_message_answered_on_the_server(self, api, received_email, smtp, imap_server):
-        api.post(f"/emails/{received_email}/reply/", {"body": "Thanks"})
+        api.post(f"/emails/reply/{received_email}/", {"body": "Thanks"})
         assert b"\\Answered" in imap_server.flags_of("INBOX", "<orig@x>")
 
     def test_subject_already_prefixed_is_not_prefixed_again(self, api, mailbox, inbox, synced, smtp):
@@ -111,33 +111,33 @@ class TestReply:
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
 
-        api.post(f"/emails/{email_id}/reply/", {"body": "Sure"})
+        api.post(f"/emails/reply/{email_id}/", {"body": "Sure"})
 
         assert smtp.sent[-1]["Subject"] == "Re: Already a reply"
 
     def test_an_explicit_recipient_overrides_the_sender(self, api, received_email, smtp):
-        api.post(f"/emails/{received_email}/reply/", {"to": ["someone@else.com"], "body": "Hi"})
+        api.post(f"/emails/reply/{received_email}/", {"to": ["someone@else.com"], "body": "Hi"})
         assert smtp.sent[-1]["To"] == "someone@else.com"
 
     def test_a_reply_needs_a_body(self, api, received_email, smtp):
-        assert api.post(f"/emails/{received_email}/reply/", {"body": ""})[0] == 400
+        assert api.post(f"/emails/reply/{received_email}/", {"body": ""})[0] == 400
         assert smtp.sent == []
 
     def test_replying_to_a_missing_email_is_rejected(self, api, mailbox, smtp):
-        status, body = api.post("/emails/nope/reply/", {"body": "Hi"})
+        status, body = api.post("/emails/reply/nope/", {"body": "Hi"})
         assert status == 400 and body["error"] == "Email not found"
 
     def test_replies_can_be_removed_from_the_conversation(self, api, received_email, smtp):
-        api.post(f"/emails/{received_email}/reply/", {"body": "Thanks"})
+        api.post(f"/emails/reply/{received_email}/", {"body": "Thanks"})
 
-        status, email = api.delete(f"/emails/{received_email}/sent-reply/0/")
+        status, email = api.delete(f"/emails/delete-sent-reply/{received_email}/0/")
         assert status == 200 and email["sent_replies"] == []
-        assert api.delete(f"/emails/{received_email}/sent-reply/5/")[0] == 404
+        assert api.delete(f"/emails/delete-sent-reply/{received_email}/5/")[0] == 404
 
 
 class TestForward:
     def test_forwarding_includes_the_original_and_its_attachments(self, api, received_email, smtp):
-        status, body = api.post(f"/emails/{received_email}/forward/", {
+        status, body = api.post(f"/emails/forward/{received_email}/", {
             "to": ["boss@example.com"], "body": "FYI"})
 
         assert status == 201
@@ -148,13 +148,13 @@ class TestForward:
         assert "FYI" in text and "Forwarded message" in text and "alice@example.com" in text
 
     def test_a_forward_is_filed_as_sent_with_its_attachments(self, api, received_email, smtp):
-        status, body = api.post(f"/emails/{received_email}/forward/", {"to": ["boss@example.com"]})
+        status, body = api.post(f"/emails/forward/{received_email}/", {"to": ["boss@example.com"]})
 
         forwarded_id = body["id"]
-        status, email = api.get(f"/emails/{forwarded_id}/")
+        status, email = api.get(f"/emails/detail/{forwarded_id}/")
         assert email["state"] == "sent" and email["has_attachment"] is True
-        assert api.get(f"/emails/{forwarded_id}/attachments/0/download/")[0] == 200
+        assert api.get(f"/emails/attachment/{forwarded_id}/0/")[0] == 200
 
     def test_forwarding_needs_a_recipient(self, api, received_email, smtp):
-        assert api.post(f"/emails/{received_email}/forward/", {"to": []})[0] == 400
+        assert api.post(f"/emails/forward/{received_email}/", {"to": []})[0] == 400
         assert smtp.sent == []

@@ -12,15 +12,16 @@ from django.urls import get_resolver
 # Endpoints that may be reached without a token. Everything else must refuse
 # anonymous requests, so adding a public endpoint means adding it here on purpose.
 PUBLIC = {
-    "/api/auth/register/",
-    "/api/auth/login/",
-    "/api/auth/refresh/",
-    "/api/auth/reset-password/",
+    "/api/authentication/register/",
+    "/api/authentication/login/",
+    "/api/authentication/refresh/",
+    "/api/authentication/reset-password/",
+    "/api/authentication/forgot-password/",
     "/api/mailboxes/google-callback/",
 }
 
 # Endpoints restricted to administrators.
-ADMIN_PREFIX = "/api/admin/"
+ADMIN_PREFIX = "/api/administration/"
 
 # Stand-in values for path parameters. The checks below are about the request
 # envelope (auth, method, body), which is handled before any lookup.
@@ -29,11 +30,11 @@ PLACEHOLDERS = {"str": "placeholder-id", "int": "0", "slug": "placeholder", "uui
 ALL_METHODS = ("get", "post", "put", "patch", "delete")
 # Endpoints that intentionally change a lot of data; skipped where a check would
 # have to send a real request with valid input.
-DESTRUCTIVE = {"/api/emails/delete-all/", "/api/auth/delete-account/"}
+DESTRUCTIVE = {"/api/emails/delete-all/", "/api/authentication/delete-account/"}
 
 
 def _fill(pattern: str) -> str:
-    """Turn "api/emails/<str:email_id>/" into a concrete path."""
+    """Turn "api/emails/detail/<str:email_id>/" into a concrete path."""
     out = pattern
     while "<" in out:
         start = out.index("<")
@@ -82,7 +83,7 @@ def _call(api, method: str, url: str, data=None, content_type="application/json"
 
 
 def test_the_inventory_found_every_endpoint():
-    assert len(ENDPOINTS) == 86, f"endpoint count changed: {len(ENDPOINTS)}"
+    assert len(ENDPOINTS) == 81, f"endpoint count changed: {len(ENDPOINTS)}"
     assert all(methods for _url, methods in ENDPOINTS), "an endpoint declares no HTTP method"
 
 
@@ -183,15 +184,15 @@ def test_an_expired_token_is_refused(api, user, settings_override=None):
 
     with override_settings(JWT_ACCESS_LIFETIME=timedelta(seconds=-10)):
         api.token = create_access_token(user["id"])
-    status, body = api.get("/auth/me/")
+    status, body = api.get("/authentication/me/")
     assert status == 401 and body["error"] == "Token expired"
 
 
 def test_a_refresh_token_cannot_be_used_as_an_access_token(api):
-    status, body = api.post("/auth/register/", {"email": "swap@example.com",
+    status, body = api.post("/authentication/register/", {"email": "swap@example.com",
                                                 "password": "password123", "name": "Swap"})
     api.token = body["refresh_token"]
-    assert api.get("/auth/me/")[0] == 401
+    assert api.get("/authentication/me/")[0] == 401
 
 
 def test_a_token_signed_with_another_key_is_refused(api, user):
@@ -203,7 +204,7 @@ def test_a_token_signed_with_another_key_is_refused(api, user):
          "exp": datetime.now(timezone.utc) + timedelta(hours=1)},
         "a-different-secret", algorithm="HS256",
     )
-    assert api.get("/auth/me/")[0] == 401
+    assert api.get("/authentication/me/")[0] == 401
 
 
 def test_an_unsigned_token_is_refused(api, user):
@@ -215,17 +216,17 @@ def test_an_unsigned_token_is_refused(api, user):
          "exp": datetime.now(timezone.utc) + timedelta(hours=1)},
         key="", algorithm="none",
     )
-    assert api.get("/auth/me/")[0] == 401
+    assert api.get("/authentication/me/")[0] == 401
 
 
 def test_error_messages_do_not_name_internal_fields(api, user):
     """A message about the request as a whole should not be prefixed with "detail"."""
-    response = api._client.get("/api/emails/placeholder/archive/",
+    response = api._client.get("/api/emails/archive/placeholder/",
                                HTTP_AUTHORIZATION=f"Bearer {api.token}")
     assert response.status_code == 405
     assert response.json()["error"] == 'Method "GET" not allowed.'
 
-    response = api._client.post("/api/emails/placeholder/archive/", data="{bad",
+    response = api._client.post("/api/emails/archive/placeholder/", data="{bad",
                                 content_type="application/json",
                                 HTTP_AUTHORIZATION=f"Bearer {api.token}")
     assert response.status_code == 400
@@ -233,5 +234,5 @@ def test_error_messages_do_not_name_internal_fields(api, user):
 
 
 def test_validation_errors_still_name_the_field_at_fault(api, user):
-    status, body = api.post("/auth/register/", {"email": "nope", "password": "short", "name": ""})
+    status, body = api.post("/authentication/register/", {"email": "nope", "password": "short", "name": ""})
     assert status == 400 and ":" in body["error"], "field name helps the client"

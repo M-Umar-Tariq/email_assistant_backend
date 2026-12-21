@@ -64,7 +64,7 @@ def test_html_body_is_stored_outside_the_metadata_document(api, mailbox, inbox, 
     assert "body_html" not in doc, "HTML must not bloat the listing document"
     assert "rich" in bodies.html_by_message(doc["_id"])[doc["message_id"]]
 
-    status, detail = api.get(f"/emails/{doc['_id']}/")
+    status, detail = api.get(f"/emails/detail/{doc['_id']}/")
     assert status == 200
     assert detail["body_is_html"] is True and "rich" in detail["body"]
 
@@ -78,7 +78,7 @@ def test_attachments_are_stored_and_downloadable(api, mailbox, inbox, synced, us
     assert doc["attachments"][0]["filename"] == "report.txt"
     assert "quarterly numbers" in doc["attachment_text"]
 
-    status, _ = api.get(f"/emails/{doc['_id']}/attachments/0/download/")
+    status, _ = api.get(f"/emails/attachment/{doc['_id']}/0/")
     assert status == 200
 
 
@@ -99,7 +99,7 @@ class TestThreading:
     def test_reply_arriving_later_reopens_the_conversation(self, api, mailbox, inbox, synced, user):
         inbox("<root@x>", subject="Project", minutes_ago=30)
         synced()
-        api.patch(f"/emails/{emails_of(user['id'])[0]['_id']}/update/", {"read": True})
+        api.patch(f"/emails/update/{emails_of(user['id'])[0]['_id']}/", {"read": True})
 
         inbox("<reply@x>", subject="Re: Project", body="Ping", minutes_ago=1, in_reply_to="<root@x>")
         assert synced(initial_sync=None)["thread_replies_added"] == 1
@@ -160,7 +160,7 @@ class TestFlagSynchronisation:
         synced()
         email_id = emails_of(user["id"])[0]["_id"]
 
-        api.patch(f"/emails/{email_id}/update/", {"read": False})
+        api.patch(f"/emails/update/{email_id}/", {"read": False})
         synced(initial_sync=None)
 
         assert email_metadata_col().find_one({"_id": email_id})["read"] is False
@@ -203,7 +203,7 @@ class TestServerSideChanges:
         inbox("<a@x>")
         synced()
         email_id = emails_of(user["id"])[0]["_id"]
-        api.post(f"/emails/{email_id}/archive/")  # also moves it out of INBOX on the server
+        api.post(f"/emails/archive/{email_id}/")  # also moves it out of INBOX on the server
         assert imap_server.find("INBOX", "<a@x>") is None
 
         # The user drags it back to the inbox in their other mail client.
@@ -220,7 +220,7 @@ class TestServerSideChanges:
         inbox("<a@x>")
         synced()
         email_id = emails_of(user["id"])[0]["_id"]
-        api.post(f"/emails/{email_id}/delete/")
+        api.post(f"/emails/delete/{email_id}/")
 
         assert synced(initial_sync="all")["synced"] == 0
         assert emails_of(user["id"]) == []
@@ -232,7 +232,7 @@ class TestRobustness:
         inbox("<a@x>")
         imap_server.password = "changed-elsewhere"
 
-        status, body = api.post(f"/mailboxes/{mailbox['id']}/sync/", {})
+        status, body = api.post(f"/mailboxes/sync/{mailbox['id']}/", {})
 
         assert status == 502
         assert "App Password" in body["error"]
@@ -244,7 +244,7 @@ class TestRobustness:
         mailboxes_col().update_many({}, {"$set": {"sync_status": "syncing",
                                                   "sync_started_at": datetime.now(timezone.utc)}})
 
-        status, body = api.post(f"/mailboxes/{mailbox['id']}/sync/", {})
+        status, body = api.post(f"/mailboxes/sync/{mailbox['id']}/", {})
 
         assert status == 200 and body["skipped_reason"] == "already_syncing"
 
@@ -255,7 +255,7 @@ class TestRobustness:
             "sync_started_at": datetime.now(timezone.utc) - timedelta(hours=1),
         }})
 
-        assert api.post(f"/mailboxes/{mailbox['id']}/sync/", {})[1]["synced"] == 1
+        assert api.post(f"/mailboxes/sync/{mailbox['id']}/", {})[1]["synced"] == 1
 
     def test_one_unparsable_message_does_not_stop_the_others(self, api, mailbox, inbox, imap_server, synced, user):
         inbox("<good1@x>", subject="Fine")
@@ -272,7 +272,7 @@ class TestRobustness:
         mailboxes_col().update_many({}, {"$set": {"sync_status": "syncing",
                                                   "sync_started_at": datetime.now(timezone.utc)}})
 
-        status, body = api.post(f"/mailboxes/{mailbox['id']}/stop-sync/")
+        status, body = api.post(f"/mailboxes/stop-sync/{mailbox['id']}/")
 
         assert status == 200 and body["stopped"] is True
         assert mailboxes_col().find_one({})["sync_status"] == "cancelled"

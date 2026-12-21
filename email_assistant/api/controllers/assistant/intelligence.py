@@ -272,7 +272,12 @@ def thread_summary(
         }
 
     # Step 5: Skip only when there is almost nothing to read — single emails can summarise.
-    readable = email_as_text(doc, body_chars=800).strip()
+    readable = (
+        doc.get("body_text")
+        or doc.get("preview")
+        or doc.get("attachment_text")
+        or ""
+    ).strip()[:800]
     if replies < THREAD_SUMMARY_MIN_REPLIES and len(readable) < MIN_BODY_CHARS_FOR_SUMMARY:
         return {
             "summary": None,

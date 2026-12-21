@@ -18,7 +18,7 @@ def mail(api, mailbox, inbox, synced):
 
 
 def run(api, **action):
-    status, body = api.post("/agent/execute/", action)
+    status, body = api.post("/assistant/execute/", action)
     assert status == 200, body
     return body
 
@@ -80,7 +80,7 @@ class TestTargeting:
         other = ApiClient(client)
         other.login(email="intruder@example.com")
 
-        status, result = other.post("/agent/execute/", {"type": "trash_email", "email_ids": list(mail.values())})
+        status, result = other.post("/assistant/execute/", {"type": "trash_email", "email_ids": list(mail.values())})
 
         assert result["status"] == "failed"
         assert email_metadata_col().count_documents({"state": "trashed"}) == 0
@@ -247,7 +247,7 @@ class TestExecutorContract:
         assert result["status"] == "failed" and "Unknown action" in result["execution_details"]
 
     def test_an_action_without_a_type_is_rejected(self, api, mail):
-        assert api.post("/agent/execute/", {"label": "nothing"})[0] == 400
+        assert api.post("/assistant/execute/", {"label": "nothing"})[0] == 400
 
     def test_every_result_reports_what_happened(self, api, mail):
         result = run(api, type="mark_read", email_id=mail["<alice@x>"], label="Mark read")
@@ -256,10 +256,10 @@ class TestExecutorContract:
 
     def test_an_action_requires_a_login(self, api, mail):
         api.token = None
-        assert api.post("/agent/execute/", {"type": "mark_all_read"})[0] == 401
+        assert api.post("/assistant/execute/", {"type": "mark_all_read"})[0] == 401
 
     def test_rejecting_an_action_changes_nothing(self, api, mail):
-        status, body = api.post("/agent/reject/act-1/")
+        status, body = api.post("/assistant/reject/act-1/")
         assert status == 200 and body == {"id": "act-1", "status": "rejected"}
 
 
@@ -273,19 +273,19 @@ class TestAgentChat:
             {"intent": "email", "plan": {"mode": "recent", "limit": 5}})
         openai.script[MAILBOX] = "You have three emails."
 
-        status, body = api.post("/ai/chat/", {"message": "what's new?"})
+        status, body = api.post("/assistant/chat/", {"message": "what's new?"})
 
         assert status == 200
         assert body["content"] == body["answer"] == "You have three emails."
         assert "sources" in body and "actions" in body
 
     def test_the_chat_endpoint_needs_a_message(self, api, mail):
-        assert api.post("/ai/chat/", {"message": "  "})[0] == 400
+        assert api.post("/assistant/chat/", {"message": "  "})[0] == 400
 
     def test_suggestions_highlight_urgent_unread_mail(self, api, mail):
         email_metadata_col().update_one({"message_id": "<alice@x>"}, {"$set": {"priority": "high"}})
 
-        status, body = api.get("/agent/suggestions/")
+        status, body = api.get("/assistant/suggestions/")
 
         assert status == 200
         assert any(item["email_id"] == mail["<alice@x>"] for item in body)
@@ -293,11 +293,11 @@ class TestAgentChat:
     def test_suggestions_filter_by_mailbox_id(self, api, mail, mailbox):
         email_metadata_col().update_one({"message_id": "<alice@x>"}, {"$set": {"priority": "high"}})
 
-        status, body = api.get(f"/agent/suggestions/?mailbox_id={mailbox['id']}")
+        status, body = api.get(f"/assistant/suggestions/?mailbox_id={mailbox['id']}")
         assert status == 200
         assert any(item["email_id"] == mail["<alice@x>"] for item in body)
 
-        status, body = api.get("/agent/suggestions/?mailbox_id=000000000000000000000000")
+        status, body = api.get("/assistant/suggestions/?mailbox_id=000000000000000000000000")
         assert status == 200
         assert body == []
 
@@ -312,17 +312,17 @@ class TestAgentChat:
             "topics_and_interests": ["budget"],
         })
 
-        status, body = api.get("/agent/profile/")
+        status, body = api.get("/assistant/profile/")
 
         assert status == 200
         assert body["key_contacts"][0]["email"] == "alice@example.com"
         assert body["email_count_analyzed"] == 3
 
     def test_the_profile_is_cached_then_rebuilt_on_request(self, api, mail, openai):
-        api.get("/agent/profile/")
+        api.get("/assistant/profile/")
         before = len(openai.calls)
-        api.get("/agent/profile/")
+        api.get("/assistant/profile/")
         assert len(openai.calls) == before, "a cached profile must not call the model again"
 
-        api.post("/agent/profile-build/", {})
+        api.post("/assistant/buildprofile/", {})
         assert len(openai.calls) > before
