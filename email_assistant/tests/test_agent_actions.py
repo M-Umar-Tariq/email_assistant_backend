@@ -46,9 +46,13 @@ class TestTargeting:
         assert result["marked"] == 1
         assert state_of(mail["<spam@x>"]) == "trashed"
 
-    def test_a_sender_filter_matches_the_whole_address_only(self, api, mail):
+    def test_a_sender_filter_matches_by_email_domain(self, api, mail):
         result = run(api, type="trash_email", from_email="shop.com")
-        assert result["status"] == "failed", "a partial address must not match"
+        assert result["status"] == "completed" and result["marked"] == 1
+
+    def test_a_sender_filter_matches_by_brand_token(self, api, mail):
+        result = run(api, type="trash_email", from_email="deals")
+        assert result["status"] == "completed" and result["marked"] == 1
 
     def test_an_action_can_target_by_keywords(self, api, mail):
         result = run(api, type="archive_email", keywords="budget")
@@ -101,6 +105,16 @@ class TestWholeInboxActions:
         assert result["marked"] == 0 and result["status"] == "completed"
 
 
+class TestRestoreFromTrash:
+    def test_restore_all_from_trash_without_filters(self, api, mail):
+        run(api, type="trash_email", from_email="deals@shop.com")
+        assert email_metadata_col().count_documents({"state": "trashed"}) == 1
+
+        result = run(api, type="restore_to_inbox", folder="trash")
+        assert result["status"] == "completed" and result["marked"] == 1
+        assert state_of(mail["<spam@x>"]) == "inbox"
+
+
 class TestReadingActions:
     def test_reading_emails_returns_a_list(self, api, mail):
         result = run(api, type="read_emails", limit=2)
@@ -143,7 +157,9 @@ class TestComposingActions:
         assert smtp.sent[-1]["To"] == "bob@example.com"
 
     def test_a_reply_draft_is_cleaned_of_model_scaffolding(self, api, mail, openai):
-        openai.script["Draft a reply email"] = "Here is the draft:\n```\nThanks, confirmed.\n```"
+        from .prompt_match import REPLY_DRAFT
+
+        openai.script[REPLY_DRAFT] = "Here is the draft:\n```\nThanks, confirmed.\n```"
 
         result = run(api, type="draft_reply", email_id=mail["<alice@x>"])
 
@@ -251,18 +267,20 @@ class TestAgentChat:
     def test_the_chat_endpoint_mirrors_the_assistant(self, api, mail, openai):
         import json as json_module
 
-        openai.script["You route messages"] = json_module.dumps(
-            {"intent": "email", "plan": {"mode": "recent", "limit": 5}})
-        openai.script["assistant with access to the user's mailbox"] = "You have three emails."
+        from .prompt_match import MAILBOX, ROUTER
 
-        status, body = api.post("/agent/chat/", {"message": "what's new?"})
+        openai.script[ROUTER] = json_module.dumps(
+            {"intent": "email", "plan": {"mode": "recent", "limit": 5}})
+        openai.script[MAILBOX] = "You have three emails."
+
+        status, body = api.post("/ai/chat/", {"message": "what's new?"})
 
         assert status == 200
         assert body["content"] == body["answer"] == "You have three emails."
         assert "sources" in body and "actions" in body
 
     def test_the_chat_endpoint_needs_a_message(self, api, mail):
-        assert api.post("/agent/chat/", {"message": "  "})[0] == 400
+        assert api.post("/ai/chat/", {"message": "  "})[0] == 400
 
     def test_suggestions_highlight_urgent_unread_mail(self, api, mail):
         email_metadata_col().update_one({"message_id": "<alice@x>"}, {"$set": {"priority": "high"}})
@@ -272,10 +290,23 @@ class TestAgentChat:
         assert status == 200
         assert any(item["email_id"] == mail["<alice@x>"] for item in body)
 
+    def test_suggestions_filter_by_mailbox_id(self, api, mail, mailbox):
+        email_metadata_col().update_one({"message_id": "<alice@x>"}, {"$set": {"priority": "high"}})
+
+        status, body = api.get(f"/agent/suggestions/?mailbox_id={mailbox['id']}")
+        assert status == 200
+        assert any(item["email_id"] == mail["<alice@x>"] for item in body)
+
+        status, body = api.get("/agent/suggestions/?mailbox_id=000000000000000000000000")
+        assert status == 200
+        assert body == []
+
     def test_the_profile_is_built_from_the_users_mail(self, api, mail, openai):
         import json as json_module
 
-        openai.script["understanding people"] = json_module.dumps({
+        from .prompt_match import PROFILE_SYSTEM
+
+        openai.script[PROFILE_SYSTEM] = json_module.dumps({
             "key_contacts": [{"name": "Alice", "email": "alice@example.com", "relationship": "colleague",
                               "interaction_frequency": "weekly", "primary_topics": ["budget"]}],
             "topics_and_interests": ["budget"],
@@ -293,5 +324,5 @@ class TestAgentChat:
         api.get("/agent/profile/")
         assert len(openai.calls) == before, "a cached profile must not call the model again"
 
-        api.post("/agent/profile/build/", {})
+        api.post("/agent/profile-build/", {})
         assert len(openai.calls) > before

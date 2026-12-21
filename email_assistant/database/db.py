@@ -42,6 +42,10 @@ def refresh_tokens_col():
     return get_db()["refresh_tokens"]
 
 
+def password_reset_codes_col():
+    return get_db()["password_reset_codes"]
+
+
 def mailboxes_col():
     return get_db()["mailboxes"]
 
@@ -52,7 +56,7 @@ def email_metadata_col():
 
 
 def email_bodies_col():
-    """HTML bodies, one document per message (see api.emails.bodies)."""
+    """HTML bodies, one document per message (see api.controllers.mail.bodies)."""
     return get_db()["email_bodies"]
 
 
@@ -124,6 +128,7 @@ _ALLOWED_UNIQUE_KEYS = {
     "deleted_messages": [],
     "meetings": [],
     "feedback": [],
+    "password_reset_codes": [{"email"}],
 }
 
 
@@ -167,6 +172,8 @@ def ensure_indexes() -> None:
     _create_index(user_settings_col(), "user_id", unique=True)
     _create_index(refresh_tokens_col(), "token")
     _create_index(refresh_tokens_col(), "expires_at", expireAfterSeconds=0)
+    _create_index(password_reset_codes_col(), "email", unique=True)
+    _create_index(password_reset_codes_col(), "expires_at", expireAfterSeconds=0)
     _create_index(mailboxes_col(), [("user_id", ASCENDING)])
     emails = email_metadata_col()
     # Folder listings: equality on user/mailbox/state, then the sort key — served from the index.
@@ -219,7 +226,7 @@ def _backfill_email_state() -> None:
     emails = email_metadata_col()
     if not emails.count_documents({"state": None}, limit=1):
         return
-    from api.emails.queries import ARCHIVED, INBOX, SENT, SPAM, TRASHED
+    from api.controllers.mail.queries import ARCHIVED, INBOX, SENT, SPAM, TRASHED
 
     # Most specific first: the old code set `trashed` alongside `spam`.
     for state, condition in (

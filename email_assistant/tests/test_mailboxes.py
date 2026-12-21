@@ -2,7 +2,7 @@
 
 import pytest
 
-from api.utils.encryption import decrypt
+from api.controllers.mailboxes.encryption import decrypt
 from database.db import email_bodies_col, email_metadata_col, mailboxes_col, meetings_col
 
 from .conftest import MAILBOX_PASSWORD
@@ -140,9 +140,9 @@ class TestRemoving:
 
 class TestGoogleConnect:
     def test_starting_the_flow_fails_clearly_when_oauth_is_not_configured(self, api, user):
-        status, body = api.get("/mailboxes/google/start/")
+        status, body = api.get("/mailboxes/google-start/")
         assert status == 400 and "not configured" in body["error"]
 
     def test_the_callback_redirects_back_to_the_app_on_a_bad_request(self, client):
-        response = client.get("/api/mailboxes/google/callback/")
+        response = client.get("/api/mailboxes/google-callback/")
         assert response.status_code == 302 and "gmail_connect=error" in response["Location"]

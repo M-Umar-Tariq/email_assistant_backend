@@ -5,6 +5,17 @@ import json
 import pytest
 
 from database.db import email_metadata_col
+from .prompt_match import (
+    DRAFT,
+    EMAIL_IMAGES,
+    EMAIL_QNA,
+    GENERAL,
+    INSTANT_REPLIES,
+    MAILBOX,
+    OFF_TOPIC,
+    ROUTER,
+    THREAD_SUMMARY,
+)
 
 
 @pytest.fixture
@@ -22,13 +33,13 @@ def conversation(api, mailbox, inbox, synced):
 def route_as(openai, intent="email", **plan):
     """Script the router's reply."""
     payload = {"intent": intent, "plan": {**{"mode": "recent", "limit": 10}, **plan} if intent == "email" else None}
-    openai.script["You route messages"] = json.dumps(payload)
+    openai.script[ROUTER] = json.dumps(payload)
 
 
 class TestRouting:
     def test_a_greeting_gets_a_short_answer_and_no_actions(self, api, user, openai):
         route_as(openai, intent="general")
-        openai.script["friendly assistant inside an email app"] = "Hello! How can I help with your email?"
+        openai.script[GENERAL] = "Hello! How can I help with your email?"
 
         status, body = api.post("/ai/ask/", {"query": "hi there"})
 
@@ -38,7 +49,7 @@ class TestRouting:
 
     def test_an_off_topic_question_is_declined_politely(self, api, user, openai):
         route_as(openai, intent="off_topic")
-        openai.script["email-only assistant"] = "I only help with email — want me to check your inbox?"
+        openai.script[OFF_TOPIC] = "I only help with email — want me to check your inbox?"
 
         status, body = api.post("/ai/ask/", {"query": "what is the weather"})
 
@@ -55,7 +66,7 @@ class TestRouting:
 class TestRetrieval:
     def test_recent_mail_is_offered_as_context_and_cited(self, api, conversation, openai):
         route_as(openai)
-        openai.script["assistant with access to the user's mailbox"] = "You have three recent emails."
+        openai.script[MAILBOX] = "You have three recent emails."
 
         status, body = api.post("/ai/ask/", {"query": "what came in recently?"})
 
@@ -73,12 +84,25 @@ class TestRetrieval:
 
     def test_search_mode_uses_semantic_search(self, api, conversation, openai, cohere):
         route_as(openai, mode="search", limit=5)
-        openai.script["assistant with access to the user's mailbox"] = "The budget email is from Alice."
+        openai.script[MAILBOX] = "The budget email is from Alice."
 
         status, body = api.post("/ai/ask/", {"query": "ebike budget"})
 
         assert status == 200
         assert any(source["subject"] == "Budget review" for source in body["sources"])
+        assert cohere.calls, "the reranker should have been consulted"
+
+    def test_hybrid_search_finds_exact_invoice_ids_via_bm25(self, api, mailbox, inbox, synced, openai, cohere):
+        inbox("<inv@x>", subject="Invoice details", body="Your invoice code is INV-99824.", minutes_ago=5)
+        synced()
+
+        route_as(openai, mode="search", limit=5)
+        openai.script[MAILBOX] = "Found your invoice INV-99824."
+
+        status, body = api.post("/ai/ask/", {"query": "where is INV-99824?"})
+
+        assert status == 200
+        assert any(source["subject"] == "Invoice details" for source in body["sources"])
         assert cohere.calls, "the reranker should have been consulted"
 
     def test_an_empty_period_is_reported_without_asking_the_model(self, api, conversation, openai):
@@ -115,7 +139,7 @@ class TestActions:
     def test_a_proposed_action_is_returned_for_approval(self, api, conversation, openai):
         route_as(openai)
         email_id = conversation["<proj@x>"]
-        openai.script["assistant with access to the user's mailbox"] = (
+        openai.script[MAILBOX] = (
             "I'll mark it read.\n```actions\n"
             f'[{{"type": "mark_read", "email_id": "{email_id}", "label": "Mark read"}}]\n```'
         )
@@ -131,7 +155,7 @@ class TestActions:
 
     def test_unknown_action_types_are_discarded(self, api, conversation, openai):
         route_as(openai)
-        openai.script["assistant with access to the user's mailbox"] = (
+        openai.script[MAILBOX] = (
             'Sure.\n```actions\n[{"type": "launch_missiles"}, {"type": "mark_all_read"}]\n```')
 
         body = api.post("/ai/ask/", {"query": "do it"})[1]
@@ -140,7 +164,7 @@ class TestActions:
 
     def test_a_malformed_action_block_does_not_break_the_answer(self, api, conversation, openai):
         route_as(openai)
-        openai.script["assistant with access to the user's mailbox"] = "Done.\n```actions\n{not json\n```"
+        openai.script[MAILBOX] = "Done.\n```actions\n{not json\n```"
 
         status, body = api.post("/ai/ask/", {"query": "do it"})
 
@@ -148,7 +172,7 @@ class TestActions:
 
     def test_a_whole_inbox_request_loads_no_individual_emails(self, api, conversation, openai):
         route_as(openai, bulk_action=True)
-        openai.script["assistant with access to the user's mailbox"] = (
+        openai.script[MAILBOX] = (
             'Marking everything read.\n```actions\n[{"type": "mark_all_read"}]\n```')
 
         body = api.post("/ai/ask/", {"query": "mark everything read"})[1]
@@ -156,21 +180,82 @@ class TestActions:
         assert body["sources"] == []
         assert [action["type"] for action in body["actions"]] == ["mark_all_read"]
 
+    def test_native_openai_tool_calls_are_extracted_into_actions(self, api, conversation, openai):
+        from types import SimpleNamespace
+        route_as(openai)
+        email_id = conversation["<proj@x>"]
+
+        openai.tool_calls = [
+            SimpleNamespace(
+                id="call_123",
+                function=SimpleNamespace(
+                    name="mark_read",
+                    arguments=json.dumps({"email_id": email_id, "label": "Mark budget read"}),
+                ),
+            )
+        ]
+        openai.script[MAILBOX] = "I will mark the budget email as read."
+
+        try:
+            status, body = api.post("/ai/ask/", {"query": "mark the budget email read"})
+            assert status == 200
+            assert body["answer"] == "I will mark the budget email as read."
+            assert len(body["actions"]) == 1
+            action = body["actions"][0]
+            assert action["type"] == "mark_read"
+            assert action["email_id"] == email_id
+            assert action["status"] == "awaiting_approval"
+            assert action["requires_approval"] is True
+
+            # Verify tools were sent to OpenAI
+            call = next(c for c in reversed(openai.calls) if MAILBOX in c["system"])
+            assert call["tools"] is not None
+            tool_names = [t["function"]["name"] for t in call["tools"]]
+            assert "mark_read" in tool_names
+            assert "send_email" in tool_names
+        finally:
+            openai.tool_calls = None
+
 
 class TestPerEmailFeatures:
     def test_a_question_about_one_email_uses_only_that_email(self, api, conversation, openai):
-        openai.script["email assistant. The user is reading"] = "Alice asks about the ebike budget."
+        openai.script[EMAIL_QNA] = "Alice asks about the ebike budget."
 
         status, body = api.post(f"/ai/ask/{conversation['<proj@x>']}/", {"query": "what does she want?"})
 
         assert status == 200 and body["answer"] == "Alice asks about the ebike budget."
         assert body["sources"] == [{"email_id": conversation["<proj@x>"], "subject": "Budget review"}]
 
+    def test_ask_about_email_with_images_uses_flagship_model(self, api, mailbox, inbox, synced, openai):
+        from database.db import email_bodies_col
+
+        inbox("<img_email@x>", sender="Designer <designer@studio.com>", subject="Logo draft",
+              body="Please see design below", minutes_ago=10)
+        synced()
+        email_id = str(email_metadata_col().find_one({"message_id": "<img_email@x>"})["_id"])
+
+        # Insert HTML containing an image tag
+        email_bodies_col().insert_one({
+            "email_id": email_id,
+            "message_id": "<img_email@x>",
+            "html": '<p>Check logo</p><img src="https://images.example.com/logo.png" />'
+        })
+
+        openai.script[EMAIL_IMAGES] = "The logo looks great with the blue tone."
+
+        status, body = api.post(f"/ai/ask/{email_id}/", {"query": "how is the logo?"})
+        assert status == 200
+        assert "logo looks great" in body["answer"]
+
+        # Verify chat_with_images ran with flagship model
+        img_call = next(c for c in reversed(openai.calls) if EMAIL_IMAGES in c["system"])
+        assert img_call["model"] == "gpt-4o"
+
     def test_asking_about_a_missing_email_is_a_404(self, api, user):
         assert api.post("/ai/ask/nope/", {"query": "hi"})[0] == 404
 
     def test_instant_replies_are_returned_with_ids(self, api, conversation, openai):
-        openai.script["3 short alternative replies"] = json.dumps([
+        openai.script[INSTANT_REPLIES] = json.dumps([
             {"label": "Accept", "tone": "positive", "text": "Friday works."},
             {"label": "Decline", "tone": "negative", "text": "Sorry, I can't."},
         ])
@@ -181,13 +266,23 @@ class TestPerEmailFeatures:
         assert body[0]["text"] == "Friday works."
 
     def test_malformed_reply_suggestions_yield_an_empty_list(self, api, conversation, openai):
-        openai.script["3 short alternative replies"] = "not json at all"
+        openai.script[INSTANT_REPLIES] = "not json at all"
         status, body = api.get(f"/ai/instant-replies/{conversation['<proj@x>']}/")
         assert status == 200 and body == []
 
     def test_a_short_thread_is_not_summarised(self, api, conversation):
-        status, body = api.get(f"/ai/thread-summary/{conversation['<other@x>']}/")
+        email_id = conversation["<other@x>"]
+        email_metadata_col().update_one(
+            {"_id": __import__("bson").ObjectId(email_id)},
+            {"$set": {"body_text": "", "preview": ""}},
+        )
+        status, body = api.get(f"/ai/thread-summary/{email_id}/")
         assert status == 200 and body["summary"] is None and body["reason"] == "too_short"
+
+    def test_a_single_email_with_content_can_be_summarised(self, api, conversation, openai):
+        openai.script[THREAD_SUMMARY] = "Digest: daily newsletter round-up."
+        status, body = api.get(f"/ai/thread-summary/{conversation['<other@x>']}/")
+        assert status == 200 and body["reason"] is None and "newsletter" in body["summary"].lower()
 
     def test_a_long_thread_is_summarised_then_cached(self, api, mailbox, inbox, synced, openai):
         inbox("<root@x>", subject="Launch", minutes_ago=40)
@@ -196,7 +291,7 @@ class TestPerEmailFeatures:
                   minutes_ago=30 - index * 5, in_reply_to="<root@x>")
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
-        openai.script["Summarise this email conversation"] = "Thread: Launch (3 messages)\n• All agreed"
+        openai.script[THREAD_SUMMARY] = "Thread: Launch (3 messages)\n• All agreed"
 
         status, first = api.get(f"/ai/thread-summary/{email_id}/")
         assert status == 200 and first["cached"] is False and "All agreed" in first["summary"]
@@ -211,65 +306,158 @@ class TestPerEmailFeatures:
             inbox(f"<r{index}@x>", minutes_ago=30 - index, in_reply_to="<root@x>")
         synced()
         email_id = str(email_metadata_col().find_one({})["_id"])
-        openai.script["Summarise this email conversation"] = "First summary"
+        openai.script[THREAD_SUMMARY] = "First summary"
         api.get(f"/ai/thread-summary/{email_id}/")
 
         inbox("<r9@x>", body="One more thing", minutes_ago=1, in_reply_to="<root@x>")
         synced(initial_sync=None)
-        openai.script["Summarise this email conversation"] = "Second summary"
+        openai.script[THREAD_SUMMARY] = "Second summary"
 
         status, body = api.get(f"/ai/thread-summary/{email_id}/")
         assert body["summary"] == "Second summary" and body["cached"] is False
 
 
-class TestInboxFilter:
-    def test_a_request_is_turned_into_filters_the_listing_understands(self, api, conversation, openai):
-        openai.script["search box into filters"] = json.dumps({
-            "participants": ["alice"], "participants_match": "any",
-            "summary": "From Alice", "response": "Showing emails involving Alice.",
-        })
-
-        status, body = api.post("/ai/inbox-filter/", {"query": "emails with alice"})
-
-        assert status == 200
-        assert body["filters"] == {"participants": ["alice"], "participants_match": "any"}
-        assert body["summary"] == "From Alice" and body["response"]
-
-        status, listing = api.get("/emails/", participants="alice", participants_match="any")
-        assert listing["total"] == 1
-
-    def test_a_conversational_question_returns_no_filters(self, api, user, openai):
-        openai.script["search box into filters"] = json.dumps(
-            {"summary": "", "response": "BCC hides recipients from each other."})
-
-        status, body = api.post("/ai/inbox-filter/", {"query": "what does bcc mean?"})
-
-        assert status == 200 and body["filters"] == {} and body["summary"] == ""
-        assert "BCC" in body["response"]
-
-    def test_nonsense_from_the_model_still_produces_a_usable_answer(self, api, user, openai):
-        openai.script["search box into filters"] = "{}"
-
-        status, body = api.post("/ai/inbox-filter/", {"query": "???"})
-
-        assert status == 200 and body["filters"] == {} and body["response"]
-
-    def test_invalid_dates_and_duplicate_keywords_are_dropped(self, api, user, openai):
-        openai.script["search box into filters"] = json.dumps({
-            "date_from": "not-a-date", "keywords": "alice", "participants": ["Alice"],
-            "unread_only": True, "read_only": True, "summary": "x", "response": "y",
-        })
-
-        filters = api.post("/ai/inbox-filter/", {"query": "alice unread"})[1]["filters"]
-
-        assert "date_from" not in filters
-        assert "keywords" not in filters, "a participant must not be duplicated as a keyword"
-        assert filters["unread_only"] is True and "read_only" not in filters
-
-    def test_an_empty_query_is_rejected(self, api, user):
-        assert api.post("/ai/inbox-filter/", {"query": ""})[0] == 400
-
-
 def test_suggested_questions_are_available(api, user):
     status, body = api.get("/ai/suggested-questions/")
     assert status == 200 and len(body) >= 3
+
+
+class TestStreamingResponses:
+    def test_assistant_ask_stream_yields_sse_events(self, api, conversation, openai):
+        route_as(openai)
+        openai.script[MAILBOX] = "Here are your emails."
+
+        status, body = api.post("/ai/ask-stream/", {"query": "what came in?"})
+
+        assert status == 200
+        assert "event: sources" in body
+        assert "event: delta" in body
+        assert "event: done" in body
+        assert "Here are your emails." in body
+
+    def test_assistant_ask_supports_stream_flag_in_body(self, api, conversation, openai):
+        route_as(openai)
+        openai.script[MAILBOX] = "Streaming answer."
+
+        status, body = api.post("/ai/ask/", {"query": "what came in?", "stream": True})
+
+        assert status == 200
+        assert "event: delta" in body
+        assert "event: done" in body
+        assert "Streaming answer." in body
+
+    def test_composer_generate_stream_yields_tokens(self, api, user, openai):
+        openai.script[DRAFT] = "Dear team, please find the project notes."
+
+        status, body = api.post("/compose/generate-stream/", {"context": "send update"})
+
+        assert status == 200
+        assert "event: delta" in body
+        assert "event: done" in body
+        assert "Dear team" in body
+
+
+class TestDynamicModelTiering:
+    def test_routing_uses_fast_model(self, api, conversation, openai):
+        route_as(openai)
+        api.post("/ai/ask/", {"query": "hello"})
+
+        router_call = next(call for call in openai.calls if ROUTER in call["system"])
+        assert router_call["model"] == "gpt-4o-mini"
+
+    def test_draft_generation_uses_flagship_model(self, api, user, openai):
+        openai.script[DRAFT] = "Draft text."
+        api.post("/compose/generate/", {"context": "test"})
+
+        draft_call = next(
+            call for call in reversed(openai.calls)
+            if "writing natural, effective emails" in call["system"]
+        )
+        assert draft_call["model"] == "gpt-4o"
+
+
+class TestSmartHeuristicPreFiltering:
+    def test_heuristic_identifies_automated_emails(self):
+        from api.controllers.mailboxes.enrich import _heuristic_priority
+
+        # No-reply sender
+        assert _heuristic_priority({"from_email": "noreply@service.com", "subject": "Welcome"}) == "low"
+        # OTP / Auth
+        assert _heuristic_priority({"from_email": "auth@bank.com", "subject": "Your verification code: 5931"}) == "low"
+        # Receipts
+        assert _heuristic_priority({"from_email": "orders@store.com", "subject": "Receipt for your order #9921"}) == "low"
+        # Human business email -> defer to LLM
+        assert _heuristic_priority({"from_email": "sarah@client.com", "subject": "Project milestone review"}) is None
+
+    def test_meeting_signals_filtering(self):
+        from api.controllers.mailboxes.enrich import _has_meeting_signals
+
+        # Has calendar text
+        assert _has_meeting_signals({}, "BEGIN:VCALENDAR...") is True
+        # Has meeting keywords
+        assert _has_meeting_signals({"subject": "Zoom sync tomorrow at 2pm"}, "") is True
+        # Plain newsletter/receipt with no meeting keywords
+        assert _has_meeting_signals({"subject": "Weekly grocery deals", "body_text": "Apples on sale"}, "") is False
+
+
+class TestFollowUpTracker:
+    def test_get_follow_ups_identifies_unanswered_questions(self, api, mailbox, inbox, synced):
+        # 4 days ago email with question
+        inbox("<urgent_query@x>", sender="Boss <boss@corp.com>", subject="Budget approval needed?",
+              body="Could you let me know if we can sign off on this today?", minutes_ago=60 * 24 * 4)
+        # 1 day ago (too recent for 3 days filter)
+        inbox("<recent_query@x>", sender="Peer <peer@corp.com>", subject="Coffee?",
+              body="Want coffee?", minutes_ago=60 * 2)
+        synced()
+
+        status, body = api.get("/ai/follow-ups/?days=3")
+        assert status == 200
+        assert body["count"] == 1
+        item = body["follow_ups"][0]
+        assert item["subject"] == "Budget approval needed?"
+        assert item["days_waiting"] >= 3
+        assert "sign off" in item["snippet"] or "approval needed" in item["snippet"]
+
+
+class TestDeepAttachmentAnalysis:
+    def test_markdown_table_formatting(self):
+        from api.controllers.mail.attachment_text import _format_markdown_table
+
+        rows = [
+            ["Item", "Quantity", "Price"],
+            ["Consulting", "10", "$1500"],
+        ]
+        table = _format_markdown_table(rows)
+        assert "| Item | Quantity | Price |" in table
+        assert "| --- | --- | --- |" in table
+        assert "| Consulting | 10 | $1500 |" in table
+
+    def test_extract_text_with_extension_fallback(self):
+        from api.controllers.mail.attachment_text import extract_text
+
+        # Unknown/generic content-type with .txt extension fallback
+        data = b"Invoice 9081 - Total due $450"
+        text = extract_text("application/octet-stream", data, filename="invoice.txt")
+        assert "Invoice 9081" in text
+
+    def test_docx_table_extraction(self):
+        import io
+        from docx import Document
+        from api.controllers.mail.attachment_text import _docx
+
+        doc = Document()
+        doc.add_paragraph("Summary of terms:")
+        table = doc.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Term"
+        table.cell(0, 1).text = "Value"
+        table.cell(1, 0).text = "Rate"
+        table.cell(1, 1).text = "$85/hr"
+
+        buffer = io.BytesIO()
+        doc.save(buffer)
+        docx_bytes = buffer.getvalue()
+
+        extracted = _docx(docx_bytes)
+        assert "Summary of terms:" in extracted
+        assert "[Table 1]" in extracted
+        assert "Term" in extracted and "$85/hr" in extracted

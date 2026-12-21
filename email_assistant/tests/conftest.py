@@ -27,6 +27,8 @@ os.environ.update({
     "QDRANT_URL": "http://unused-in-tests:6333",
     "QDRANT_API_KEY": "",
     "OPENAI_API_KEY": "test-openai-key",
+    "OPENAI_FAST_MODEL": "gpt-4o-mini",
+    "OPENAI_FLAGSHIP_MODEL": "gpt-4o",
     "COHERE_API_KEY": "test-cohere-key",
     "JWT_SECRET_KEY": "test-jwt-secret-key-at-least-32-bytes-long",
     "JWT_ACCESS_LIFETIME_MINUTES": "60",
@@ -47,12 +49,12 @@ from django.conf import settings  # noqa: E402
 import mongomock  # noqa: E402
 from qdrant_client import QdrantClient  # noqa: E402
 
-import api.mail.imap as imap_module  # noqa: E402
-import api.mail.smtp as smtp_module  # noqa: E402
-import api.utils.background as background  # noqa: E402
-import api.utils.embedding as embedding_module  # noqa: E402
-import api.utils.llm as llm_module  # noqa: E402
-import api.utils.rerank as rerank_module  # noqa: E402
+import api.controllers.mailboxes.imap as imap_module  # noqa: E402
+import api.controllers.mailboxes.smtp as smtp_module  # noqa: E402
+import api.controllers.mail.background as background  # noqa: E402
+import api.controllers.assistant.embedding as embedding_module  # noqa: E402
+import api.controllers.assistant.llm as llm_module  # noqa: E402
+import api.controllers.assistant.rerank as rerank_module  # noqa: E402
 import database.db as db  # noqa: E402
 
 from .fakes import (  # noqa: E402
@@ -103,7 +105,7 @@ def _wire_fakes():
     db.get_qdrant = lambda: qdrant
     # Modules that imported `get_qdrant` by name need the fake too.
     import api.controllers.administration.services as admin_services
-    import api.utils.vector_store as vector_store
+    import api.controllers.assistant.vector_store as vector_store
 
     vector_store.get_qdrant = lambda: qdrant
     admin_services.get_qdrant = lambda: qdrant
@@ -173,6 +175,53 @@ def client():
     return Client()
 
 
+class ApiResponseWrapper(dict):
+    """Wrapper that exposes both ResponseHelper metadata and direct result properties."""
+    def __getitem__(self, item):
+        if super().__contains__(item):
+            return super().__getitem__(item)
+        res = super().get("result")
+        if isinstance(res, dict) and item in res:
+            return res[item]
+        if isinstance(res, list) and isinstance(item, int):
+            return res[item]
+        raise KeyError(item)
+
+    def get(self, item, default=None):
+        if super().__contains__(item):
+            return super().get(item, default)
+        res = super().get("result")
+        if isinstance(res, dict) and item in res:
+            return res[item]
+        return default
+
+    def __contains__(self, item):
+        if super().__contains__(item):
+            return True
+        res = self.get("result")
+        if isinstance(res, dict):
+            return item in res
+        return False
+
+    def __iter__(self):
+        res = self.get("result")
+        if isinstance(res, list):
+            return iter(res)
+        return super().__iter__()
+
+    def __len__(self):
+        res = self.get("result")
+        if isinstance(res, list):
+            return len(res)
+        return super().__len__()
+
+    def __eq__(self, other):
+        if super().__eq__(other):
+            return True
+        res = self.get("result")
+        return res == other
+
+
 class ApiClient:
     """Thin wrapper that keeps the access token and returns (status, body)."""
 
@@ -189,12 +238,20 @@ class ApiClient:
             import json
 
             response = getattr(self._client, method.lower())(
-                url, data=json.dumps(data) if data is not None else None,
+                # An empty string, not None: Django's test client would send b"None".
+                url, data=json.dumps(data) if data is not None else "",
                 content_type="application/json", **headers,
             )
         body = None
-        if response.content and response.get("Content-Type", "").startswith("application/json"):
-            body = response.json()
+        content_type = response.get("Content-Type", "")
+        if getattr(response, "streaming", False):
+            body = b"".join(response.streaming_content).decode("utf-8")
+        elif response.content and content_type.startswith("application/json"):
+            raw_json = response.json()
+            if isinstance(raw_json, dict) and "response_code" in raw_json and "result" in raw_json:
+                body = ApiResponseWrapper(raw_json)
+            else:
+                body = raw_json
         return response.status_code, body
 
     def get(self, path, **query):

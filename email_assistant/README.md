@@ -1,7 +1,7 @@
 # Smart Mail AI — backend
 
-Django REST API. All data lives in MongoDB (accessed with PyMongo); Qdrant stores only
-embedding vectors for semantic search. There is no SQL database and no ORM.
+Django REST API. All data lives in MongoDB (accessed with PyMongo); Qdrant stores
+embedding vectors for the AI assistant. There is no SQL database and no ORM.
 
 ## Running it
 
@@ -15,19 +15,13 @@ Configuration comes from `.env` (see `email_assistant/settings.py` for every var
 On start-up the server runs idempotent maintenance: it creates indexes, backfills fields
 added by newer versions, and clears sync locks left by a crash.
 
-One-time migration for mailboxes synced by an older version:
-
-```bash
-python manage.py migrate_email_content
-```
-
 ## Tests
 
 ```bash
 python -m pytest
 ```
 
-355 tests, no network and no database required: MongoDB, Qdrant, OpenAI, Cohere, IMAP and
+No network and no database required: MongoDB, Qdrant, OpenAI, Cohere, IMAP and
 SMTP are all replaced by in-memory fakes (`tests/fakes.py`). The fakes stand in for the
 *clients*, so the real parsing, batching and error handling still runs.
 
@@ -35,53 +29,38 @@ SMTP are all replaced by in-memory fakes (`tests/fakes.py`). The fakes stand in 
 
 ```
 api/
-├── authentication.py   JWT tokens, @jwt_required / @admin_required
-├── http.py             request helpers and error responses
-├── exceptions.py       every error rendered as JSON
+├── apps.py             start-up maintenance and environment checks
 ├── urls.py             where each controller is mounted
-├── controllers/        the HTTP surface — see below
-├── emails/             shared email domain
-│   ├── queries.py      the folder rules every listing and count uses
-│   ├── store.py        find, flag, move, snooze and delete email
-│   ├── serialization.py  email document -> API response
-│   └── bodies.py        HTML bodies, kept out of the listing documents
-├── mail/               talking to mail servers
-│   ├── imap.py / smtp.py / google_oauth.py
-│   ├── parser.py       raw message -> fields
-│   ├── threads.py      conversation grouping
-│   ├── sync.py         INBOX synchronisation
-│   └── enrich.py       labels, priority, meetings and embeddings for new mail
-└── utils/              llm, embedding, rerank, classify, vector_store, ai_context, …
+├── http.py             request helpers shared by every view
+├── exceptions.py       every error rendered as JSON
+├── checks.py           Django system checks for configuration
+└── controllers/        one package per feature
+    ├── authentication/ JWT tokens and account routes (`jwt.py`)
+    ├── administration/
+    ├── mailboxes/      connect, sync, IMAP, SMTP, OAuth, parser, scheduler
+    ├── mail/           list, organise, send; email queries, store, bodies
+    ├── assistant/      chat, actions, per-email AI, learned profile, LLM
+    ├── compose/        draft, rewrite, proofread, contact history
+    ├── calendar/       meetings and suggestions found in email
+    ├── insights/       analytics charts and the daily briefing
+    ├── settings/
+    └── feedback/
 ```
 
-Every controller holds exactly three files:
-
-| File | Contains |
-| --- | --- |
-| `services.py` | business logic, database work, calls to external services |
-| `view.py` | request handling, input validation, response shaping |
-| `url.py` | that controller's routes |
+A controller's HTTP surface is `view.py`, `services.py`, `dal.py` and one `urls.py`. A subsystem that is large enough to name on its own stays a separate module in that package (for example `mailboxes/sync.py`, `assistant/actions.py`, `mail/sending.py`). When one feature serves more than one URL prefix, every path is still listed in that single `urls.py`.
 
 | Controller | Responsibility |
 | --- | --- |
 | `authentication` | register, log in, tokens, profile, delete account |
-| `mailboxes` | connect/edit/remove a mailbox, Google sign-in, run a sync |
-| `inbox` | list, filter, count and open email; download attachments |
-| `email_actions` | read/star flags, labels, folder moves, snooze, bulk actions, delete |
-| `outbox` | send, reply and forward |
-| `meeting_suggestions` | meetings detected in email, awaiting the user's approval |
-| `calendar` | calendar meetings and conflict detection |
-| `daily_briefing` | the dashboard summary |
-| `analytics` | volume, senders and label charts |
-| `assistant` | the conversational assistant (`/ai/ask/`, `/agent/chat/`) |
-| `assistant_actions` | carrying out actions the user approved |
-| `email_intelligence` | AI for one email: questions, instant replies, thread summary, inbox filter |
-| `user_profile` | the profile learned from a user's mail |
-| `composer` | drafting, rewriting, proofreading, contact history |
-| `search` | semantic search |
+| `administration` | admin dashboard and user management |
+| `mailboxes` | connect, edit, remove and sync a mailbox, including Google sign-in |
+| `mail` | list, filter, open, organise and send email |
+| `assistant` | conversational assistant, approved actions, per-email AI, learned profile |
+| `compose` | drafting, rewriting, proofreading, contact history |
+| `calendar` | calendar meetings and meeting suggestions found in email |
+| `insights` | volume, senders, label charts and the daily briefing |
 | `settings` | preferences, label rules, re-labelling |
 | `feedback` | product feedback |
-| `administration` | admin dashboard and user management |
 
 Several controllers share a URL prefix (everything about email is under `/api/emails/`),
 so the client-facing API is unchanged by how the code is organised.
@@ -105,6 +84,5 @@ document) so folder listings and counts are served from an index.
 
 The inbox keyword filter runs a regular-expression scan so that partial words match
 (searching "ebike" finds "E-Bike"). That scans the emails in the current folder: fine up
-to a few thousand, slower beyond. Content search at scale is what `/api/search/`
-(semantic search over Qdrant) is for. Adding a MongoDB text index would make the filter
+to a few thousand, slower beyond. Adding a MongoDB text index would make the filter
 fast but would stop partial words from matching.

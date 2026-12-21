@@ -4,10 +4,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from api.emails import bodies
-from api.emails.queries import ARCHIVED, INBOX, TRASHED
-from api.mail import imap, sync
-from api.mail.sync import FETCH_BATCH, FETCH_BATCH_BYTES
+from api.controllers.mail import bodies
+from api.controllers.mail.queries import ARCHIVED, INBOX, TRASHED
+from api.controllers.mailboxes import imap, sync
+from api.controllers.mailboxes.sync import FETCH_BATCH, FETCH_BATCH_BYTES
 from database.db import deleted_messages_col, email_metadata_col, mailboxes_col
 
 from .fakes import make_message
@@ -307,8 +307,10 @@ class TestFetchBatching:
 
 def test_sync_enriches_every_imported_email(api, mailbox, inbox, synced, user, openai):
     """Labels, priority and embeddings are applied even though they run on a worker thread."""
+    from .prompt_match import PRIORITY_BATCH
+
     openai.script = {
-        "priority classifier": lambda system, user_message: "[" + ", ".join(
+        PRIORITY_BATCH: lambda system, user_message: "[" + ", ".join(
             ['{"priority": "high"}'] * len(user_message.split("[")[1:])) + "]",
     }
     for i in range(3):

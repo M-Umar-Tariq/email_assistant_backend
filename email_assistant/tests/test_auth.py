@@ -141,3 +141,72 @@ class TestAccountDeletion:
         for collection in (email_metadata_col, email_bodies_col, mailboxes_col, user_settings_col):
             assert collection().count_documents({"user_id": user["id"]}) == 0, collection.__name__
         assert api.get("/auth/me/")[0] == 401
+
+
+class TestResetPassword:
+    @staticmethod
+    def _capture_reset_code(monkeypatch):
+        captured = {}
+
+        def fake_send(**kwargs):
+            import re
+
+            match = re.search(r"Your verification code: (\d{6})", kwargs["text_body"])
+            captured["code"] = match.group(1)
+
+        monkeypatch.setattr(
+            "api.controllers.authentication.services.send_system_email",
+            fake_send,
+        )
+        return captured
+
+    def test_reset_password_updates_credentials(self, api, monkeypatch):
+        captured = self._capture_reset_code(monkeypatch)
+        register(api, email="reset@example.com", first_name="John", last_name="Doe")
+        status, _ = api.post("/authentication/forgot-password/", {
+            "email": "reset@example.com",
+        })
+        assert status == 200
+        assert len(captured["code"]) == 6
+
+        status, body = api.post("/authentication/reset-password/", {
+            "email": "reset@example.com",
+            "code": captured["code"],
+            "new_password": "newpassword123",
+        })
+        assert status == 200
+        assert "message" in body
+
+        status, _ = api.post("/authentication/login/", {
+            "email": "reset@example.com",
+            "password": "password123",
+        })
+        assert status == 401
+
+        status, login_body = api.post("/authentication/login/", {
+            "email": "reset@example.com",
+            "password": "newpassword123",
+        })
+        assert status == 200
+        assert login_body["user"]["name"] == "John Doe"
+
+    def test_reset_password_unknown_email_returns_404(self, api, monkeypatch):
+        self._capture_reset_code(monkeypatch)
+        status, body = api.post("/authentication/forgot-password/", {
+            "email": "unknown@example.com",
+        })
+        assert status == 404
+        assert "No account found" in body["error"]
+
+    def test_reset_password_rejects_wrong_code(self, api, monkeypatch):
+        self._capture_reset_code(monkeypatch)
+        register(api, email="badcode@example.com")
+        api.post("/authentication/forgot-password/", {"email": "badcode@example.com"})
+        status, body = api.post("/authentication/reset-password/", {
+            "email": "badcode@example.com",
+            "code": "000000",
+            "new_password": "newpassword123",
+        })
+        assert status == 400
+        assert "Invalid" in body["error"]
+

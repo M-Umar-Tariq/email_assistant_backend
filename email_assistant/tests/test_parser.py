@@ -2,8 +2,8 @@
 
 from datetime import datetime, timezone
 
-from api.mail.parser import normalize_message_id, parse_addresses, parse_message
-from api.utils.email_body import clean_email_body
+from api.controllers.mailboxes.parser import normalize_message_id, parse_addresses, parse_message
+from api.controllers.mail.bodies import clean_email_body
 
 from .fakes import make_message
 
@@ -126,3 +126,47 @@ def test_clean_email_body_collapses_tracking_links_and_whitespace():
     cleaned = clean_email_body(raw)
     assert "[link]" in cleaned
     assert "\n\n\n" not in cleaned
+
+
+def test_attachment_names_are_stripped_of_control_characters_and_paths():
+    """A sender-chosen name reaches a response header, so it must be safe to use."""
+    from api.controllers.mail.attachment_text import safe_filename
+
+    assert safe_filename('in"voice\r\nX-Injected: yes.txt') == 'in"voice  X-Injected: yes.txt'
+    assert "/" not in safe_filename("../../etc/passwd")
+    assert safe_filename("") == "unnamed"
+    assert safe_filename(None) == "unnamed"
+    assert len(safe_filename("a" * 500)) <= 200
+    assert safe_filename("report (final).pdf") == "report (final).pdf"
+
+
+def test_an_encoded_filename_with_a_newline_is_cleaned():
+    encoded = "=?utf-8?B?" + __import__("base64").b64encode(b"bad\r\nname.txt").decode() + "?="
+    parsed = parse(attachments=[("placeholder.txt", b"x", "text/plain")])
+    # The parser decodes then sanitises; check the sanitiser against the decoded form.
+    from api.controllers.mail.attachment_text import safe_filename
+    from email.header import decode_header, make_header
+
+    decoded = str(make_header(decode_header(encoded)))
+    assert "\r" not in safe_filename(decoded) and "\n" not in safe_filename(decoded)
+    assert parsed["attachments"][0]["filename"] == "placeholder.txt"
+
+
+class TestBodyCleanupLimits:
+    """The named thresholds in `email_body` behave as their names say."""
+
+    def test_a_long_tracking_link_is_collapsed(self):
+        from api.controllers.mail.bodies import LONG_URL_LENGTH, clean_email_body
+
+        long_url = "https://t.example.com/" + "a" * LONG_URL_LENGTH
+        assert clean_email_body(f"Hi {long_url} bye") == "Hi [link] bye"
+
+    def test_a_short_link_is_left_readable(self):
+        from api.controllers.mail.bodies import clean_email_body
+
+        assert "https://ex.co/a" in clean_email_body("See https://ex.co/a now")
+
+    def test_long_runs_of_blank_lines_collapse_to_one(self):
+        from api.controllers.mail.bodies import clean_email_body
+
+        assert clean_email_body("a\n\n\n\n\nb") == "a\n\nb"

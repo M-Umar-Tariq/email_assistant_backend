@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from api.emails.queries import (
+from api.controllers.mail.queries import (
     ARCHIVED,
     INBOX,
     SENT,

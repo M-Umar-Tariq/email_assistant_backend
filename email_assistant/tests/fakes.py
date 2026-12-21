@@ -1,27 +1,14 @@
-"""In-memory stand-ins for the external services the backend talks to.
-
-These replace the *clients* (OpenAI, Cohere, IMAP, SMTP), not our own functions, so the
-tests still exercise the real parsing, batching and error handling in `api.utils` and
-`api.mail`.
-"""
-
 import re
 from email.message import EmailMessage
 from email.utils import format_datetime
 from types import SimpleNamespace
 
+from tests.prompt_match import PromptRole, detect_role
+
 EMBEDDING_SIZE = 1536
 
 
-# ── OpenAI ───────────────────────────────────────────────────────────────────
-
 class FakeOpenAI:
-    """Scripted chat completions and deterministic embeddings.
-
-    `script` maps a substring of the system prompt to either a string or a callable
-    `(system_prompt, user_message) -> str`. The first match wins; `calls` records
-    everything for assertions.
-    """
 
     def __init__(self):
         self.script: dict = {}
@@ -31,14 +18,41 @@ class FakeOpenAI:
         self.embeddings = SimpleNamespace(create=self._embed_create)
 
     # -- chat --
-    def _chat_create(self, model, messages, temperature=0.7, max_tokens=None, response_format=None, **_):
+    def _chat_create(self, model, messages, temperature=0.7, max_tokens=None, response_format=None, tools=None, tool_choice=None, stream=False, **kwargs):
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
         if isinstance(user, list):  # vision request
             user = " ".join(part.get("text", "") for part in user if isinstance(part, dict))
-        self.calls.append({"model": model, "system": system, "user": user, "messages": messages})
+        self.calls.append({"model": model, "system": system, "user": user, "messages": messages, "tools": tools, "stream": stream})
         content = self._reply_for(system, user, bool(response_format))
-        message = SimpleNamespace(content=content)
+        tool_calls = getattr(self, "tool_calls", None)
+
+        if stream:
+            def chunk_generator():
+                words = content.split(" ")
+                for i, word in enumerate(words):
+                    part = word if i == 0 else " " + word
+                    delta = SimpleNamespace(content=part, tool_calls=None)
+                    yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+                if tool_calls:
+                    for i, tc in enumerate(tool_calls):
+                        func = getattr(tc, "function", None)
+                        name = getattr(func, "name", "") if func else ""
+                        args = getattr(func, "arguments", "") if func else ""
+                        delta = SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=i,
+                                    id=getattr(tc, "id", f"call_{i}"),
+                                    function=SimpleNamespace(name=name, arguments=args),
+                                )
+                            ],
+                        )
+                        yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+            return chunk_generator()
+
+        message = SimpleNamespace(content=content, tool_calls=tool_calls)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     def _reply_for(self, system: str, user: str, wants_json: bool) -> str:
@@ -53,23 +67,20 @@ class FakeOpenAI:
 
     def _default_reply(self, system: str, user: str, wants_json: bool) -> str:
         count = self._items_in(user)
-        if "labeling assistant" in system:
+        role = detect_role(system)
+        if role == PromptRole.LABEL_BATCH:
             return "[" + ", ".join(["[]"] * count) + "]"
-        if "priority classifier" in system:
+        if role == PromptRole.PRIORITY_BATCH:
             return "[" + ", ".join(['{"priority": "medium"}'] * count) + "]"
-        if "extract concretely scheduled meetings" in system:
+        if role == PromptRole.MEETING_BATCH:
             return "[" + ", ".join(["null"] * count) + "]"
-        if "You route messages" in system:
+        if role == PromptRole.ROUTER:
             return '{"intent": "email", "plan": {"mode": "recent", "limit": 10}}'
-        if "search box into filters" in system:
-            return '{"summary": "", "response": "Nothing to filter."}'
-        if "summarise today" in system.lower():
+        if role == PromptRole.BRIEFING:
             return '{"summaries": []}'
-        if "understanding people" in system:
+        if role == PromptRole.PROFILE:
             return "{}"
-        if "proofreader" in system:
-            return "[]"
-        if "3 short alternative replies" in system:
+        if role == PromptRole.INSTANT_REPLIES:
             return "[]"
         return "{}" if wants_json else "Test answer."
 
@@ -159,7 +170,7 @@ class FakeImapServer:
 
 
 class FakeIMAPClient:
-    """Implements the subset of imapclient used by `api.mail.imap`."""
+    """Implements the subset of imapclient used by `api.controllers.mailboxes.imap`."""
 
     server: FakeImapServer = None  # set by the test fixture
 

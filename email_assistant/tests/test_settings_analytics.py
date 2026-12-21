@@ -1,4 +1,4 @@
-"""Settings, labelling, the dashboard briefing, analytics, compose helpers and search."""
+"""Settings, labelling, the dashboard briefing, analytics and compose helpers."""
 
 import json
 from datetime import timedelta
@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 from database.db import email_metadata_col
+from .prompt_match import BRIEFING, DRAFT, LABEL_BATCH, REWRITE
 
 
 class TestSettings:
@@ -52,7 +53,7 @@ class TestSettings:
 class TestLabelling:
     def test_labels_are_applied_during_sync_from_the_users_rules(self, api, mailbox, inbox, synced, openai):
         api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
-        openai.script["email labeling assistant"] = '[["Finance"]]'
+        openai.script[LABEL_BATCH] = '[["Finance"]]'
         inbox("<inv@x>", subject="Invoice 1", minutes_ago=5)
 
         synced()
@@ -61,7 +62,7 @@ class TestLabelling:
 
     def test_labels_the_model_invents_are_ignored(self, api, mailbox, inbox, synced, openai):
         api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}]})
-        openai.script["email labeling assistant"] = '[["Finance", "MadeUp"]]'
+        openai.script[LABEL_BATCH] = '[["Finance", "MadeUp"]]'
         inbox("<inv@x>", minutes_ago=5)
 
         synced()
@@ -71,7 +72,7 @@ class TestLabelling:
     def test_no_labels_are_applied_when_the_feature_is_off(self, api, mailbox, inbox, synced, openai):
         api.patch("/settings/", {"ai_label_rules": [{"name": "Finance", "instruction": "money"}],
                                  "auto_labeling": False})
-        openai.script["email labeling assistant"] = '[["Finance"]]'
+        openai.script[LABEL_BATCH] = '[["Finance"]]'
         inbox("<inv@x>", minutes_ago=5)
 
         synced()
@@ -83,7 +84,7 @@ class TestLabelling:
         for index in range(2):
             inbox(f"<m{index}@x>", minutes_ago=index + 1)
         synced()
-        openai.script["email labeling assistant"] = '[["Finance"], ["Finance"]]'
+        openai.script[LABEL_BATCH] = '[["Finance"], ["Finance"]]'
 
         status, body = api.post("/settings/relabel/")
 
@@ -110,11 +111,27 @@ class TestBriefing:
         assert body["mailboxes"][0]["id"] == mailbox["id"]
         assert body["mailboxes"][0]["unread"] == 1
 
-    def test_the_briefing_counts_only_todays_meetings_still_to_come(self, api, mailbox, user, now):
-        api.post("/calendar/", {"title": "Earlier", "start": (now - timedelta(hours=3)).isoformat(),
-                                "end": (now - timedelta(hours=2)).isoformat()})
-        api.post("/calendar/", {"title": "Later", "start": (now + timedelta(hours=2)).isoformat(),
-                                "end": (now + timedelta(hours=3)).isoformat()})
+    def test_the_briefing_counts_only_todays_meetings_still_to_come(self, api, mailbox, user, monkeypatch):
+        from datetime import datetime, timezone
+
+        from api.controllers.calendar import services as calendar_services
+
+        anchor = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+        real_datetime = calendar_services.datetime
+
+        class PatchedDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None:
+                    return anchor.astimezone(tz)
+                return anchor
+
+        monkeypatch.setattr(calendar_services, "datetime", PatchedDatetime)
+
+        api.post("/calendar/", {"title": "Earlier", "start": (anchor - timedelta(hours=3)).isoformat(),
+                                "end": (anchor - timedelta(hours=2)).isoformat()})
+        api.post("/calendar/", {"title": "Later", "start": (anchor + timedelta(hours=2)).isoformat(),
+                                "end": (anchor + timedelta(hours=3)).isoformat()})
 
         stats = api.get("/briefing/")[1]["stats"]
 
@@ -124,7 +141,7 @@ class TestBriefing:
     def test_the_ai_briefing_summarises_per_mailbox(self, api, mailbox, inbox, synced, openai):
         inbox("<a@x>", sender="Alice <alice@example.com>", subject="Budget", minutes_ago=5)
         synced()
-        openai.script["summarise today's emails"] = json.dumps(
+        openai.script[BRIEFING] = json.dumps(
             {"summaries": [{"index": 0, "summary": "• Alice sent the budget"}]})
 
         status, body = api.get("/briefing/ai/")
@@ -187,7 +204,7 @@ class TestAnalytics:
 
 class TestComposeHelpers:
     def test_a_draft_is_generated_with_the_senders_name(self, api, user, openai):
-        openai.script["email drafting assistant"] = "Dear Bob,\n\nThanks.\n\nUmar"
+        openai.script[DRAFT] = "Dear Bob,\n\nThanks.\n\nUmar"
 
         status, body = api.post("/compose/generate/", {"to": "bob@example.com", "subject": "Thanks",
                                                        "context": "thank him", "sender_name": "Umar"})
@@ -195,30 +212,13 @@ class TestComposeHelpers:
         assert status == 200 and "Umar" in body["draft"]
         assert "Umar" in openai.calls[-1]["system"], "the signature name must reach the model"
 
-    def test_text_can_be_rewritten_and_translated(self, api, user, openai):
-        openai.script["email editing assistant"] = "Shorter text."
+    def test_text_can_be_rewritten(self, api, user, openai):
+        openai.script[REWRITE] = "Shorter text."
 
         assert api.post("/compose/rewrite/", {"text": "long text", "action": "shorten"})[1]["rewritten"]
-        status, _ = api.post("/compose/rewrite/", {"text": "hello", "action": "translate",
-                                                   "target_language": "Urdu"})
-        assert status == 200
-        assert "Urdu" in openai.calls[-1]["system"]
 
     def test_rewriting_needs_text(self, api, user):
         assert api.post("/compose/rewrite/", {"text": "  "})[0] == 400
-
-    def test_proofreading_returns_numbered_issues(self, api, user, openai):
-        openai.script["proofreader"] = json.dumps([
-            {"type": "grammar", "severity": "error", "original": "teh",
-             "suggestion": "the", "explanation": "typo"}])
-
-        status, body = api.post("/compose/proofread/", {"text": "teh cat"})
-
-        assert status == 200 and body[0]["id"] == "pr-0" and body[0]["suggestion"] == "the"
-
-    def test_proofreading_survives_a_bad_model_reply(self, api, user, openai):
-        openai.script["proofreader"] = "I could not parse that"
-        assert api.post("/compose/proofread/", {"text": "x"})[1] == []
 
     def test_contact_history_is_summarised(self, api, mailbox, inbox, synced):
         inbox("<a@x>", sender="Alice <alice@example.com>", subject="First", minutes_ago=30)
@@ -235,32 +235,6 @@ class TestComposeHelpers:
         assert api.get("/compose/contact/")[0] == 400
 
 
-class TestSearch:
-    def test_searching_finds_matching_mail(self, api, mailbox, inbox, synced, cohere):
-        inbox("<a@x>", subject="Budget review", body="The ebike budget needs approval", minutes_ago=20)
-        inbox("<b@x>", subject="Lunch", body="Fancy a sandwich?", minutes_ago=10)
-        synced()
-
-        status, body = api.get("/search/", q="ebike budget approval")
-
-        assert status == 200 and body
-        assert body[0]["subject"] == "Budget review"
-        assert "relevance_score" in body[0]
-
-    def test_search_needs_a_query(self, api, user):
-        assert api.get("/search/", q="  ")[0] == 400
-
-    def test_search_results_never_cross_users(self, api, mailbox, inbox, synced, client):
-        from .conftest import ApiClient
-
-        inbox("<a@x>", subject="Secret plans", minutes_ago=5)
-        synced()
-        other = ApiClient(client)
-        other.login(email="intruder@example.com")
-
-        assert other.get("/search/", q="secret plans")[1] == []
-
-
 class TestFeedback:
     def test_feedback_is_accepted(self, api, user):
         status, body = api.post("/feedback/", {"message": "Love the app", "category": "idea"})
@@ -275,3 +249,43 @@ class TestFeedback:
     @pytest.mark.parametrize("message", ["", "   ", "x" * 9000])
     def test_invalid_messages_are_rejected(self, api, user, message):
         assert api.post("/feedback/", {"message": message})[0] == 400
+
+
+class TestAutomaticSyncSetting:
+    """How often the background worker syncs is chosen by the user, in the app."""
+
+    def test_a_new_account_has_a_sensible_default(self, api, user):
+        from api.controllers.settings.services import (AUTO_SYNC_CHOICES,
+                                                       DEFAULT_AUTO_SYNC_MINUTES)
+
+        body = api.get("/settings/")[1]
+
+        assert body["auto_sync_minutes"] == DEFAULT_AUTO_SYNC_MINUTES
+        assert body["auto_sync_minutes"] in AUTO_SYNC_CHOICES
+
+    def test_the_user_can_choose_a_different_interval(self, api, user):
+        status, body = api.patch("/settings/", {"auto_sync_minutes": 60})
+
+        assert status == 200 and body["auto_sync_minutes"] == 60
+        assert api.get("/settings/")[1]["auto_sync_minutes"] == 60
+
+    def test_the_user_can_switch_it_off(self, api, user):
+        status, body = api.patch("/settings/", {"auto_sync_minutes": 0})
+
+        assert status == 200 and body["auto_sync_minutes"] == 0
+
+    @pytest.mark.parametrize("value", [1, 3, 7, -5, 99999, "soon", None])
+    def test_an_interval_nobody_can_pick_is_refused(self, api, user, value):
+        status, body = api.patch("/settings/", {"auto_sync_minutes": value})
+
+        assert status == 400, f"{value} should not be accepted"
+        assert "error" in body
+
+    def test_changing_it_leaves_the_other_settings_alone(self, api, user):
+        api.patch("/settings/", {"occupation": "Finance lead"})
+
+        api.patch("/settings/", {"auto_sync_minutes": 30})
+
+        body = api.get("/settings/")[1]
+        assert body["occupation"] == "Finance lead"
+        assert body["auto_sync_minutes"] == 30

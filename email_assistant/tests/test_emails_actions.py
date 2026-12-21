@@ -2,7 +2,7 @@
 
 import pytest
 
-from api.mail import imap
+from api.controllers.mailboxes import imap
 from database.db import email_bodies_col, email_metadata_col
 
 
@@ -129,29 +129,29 @@ class TestSnooze:
 
 class TestBulkActions:
     def test_bulk_actions_report_what_they_could_not_find(self, api, three_emails):
-        status, body = api.post("/emails/bulk/trash/", {"email_ids": three_emails[:2] + ["ghost"]})
+        status, body = api.post("/emails/bulk-trash/", {"email_ids": three_emails[:2] + ["ghost"]})
 
         assert status == 200
         assert body["processed"] == 2 and body["failed"] == ["ghost"]
         assert counts(api)["trash"] == 2
 
     def test_bulk_update_sets_flags_for_many_at_once(self, api, three_emails):
-        status, body = api.post("/emails/bulk/update/", {"email_ids": three_emails, "read": True, "starred": True})
+        status, body = api.post("/emails/bulk-update/", {"email_ids": three_emails, "read": True, "starred": True})
 
         assert status == 200 and body["processed"] == 3
         assert email_metadata_col().count_documents({"read": True, "starred": True}) == 3
 
     def test_bulk_endpoints_validate_their_input(self, api, three_emails):
-        assert api.post("/emails/bulk/trash/", {"email_ids": []})[0] == 400
-        assert api.post("/emails/bulk/trash/", {})[0] == 400
-        assert api.post("/emails/bulk/update/", {"email_ids": three_emails})[0] == 400
-        assert api.post("/emails/bulk/snooze/", {"email_ids": three_emails, "hours": 0})[0] == 400
+        assert api.post("/emails/bulk-trash/", {"email_ids": []})[0] == 400
+        assert api.post("/emails/bulk-trash/", {})[0] == 400
+        assert api.post("/emails/bulk-update/", {"email_ids": three_emails})[0] == 400
+        assert api.post("/emails/bulk-snooze/", {"email_ids": three_emails, "hours": 0})[0] == 400
 
     def test_bulk_move_to_inbox_restores_everything(self, api, three_emails):
-        api.post("/emails/bulk/archive/", {"email_ids": three_emails})
+        api.post("/emails/bulk-archive/", {"email_ids": three_emails})
         assert counts(api)["archive"] == 3
 
-        api.post("/emails/bulk/move-to-inbox/", {"email_ids": three_emails})
+        api.post("/emails/bulk-move-to-inbox/", {"email_ids": three_emails})
         assert counts(api)["inbox_total"] == 3
 
     def test_a_user_cannot_act_on_another_users_emails(self, api, three_emails, client):
@@ -160,7 +160,7 @@ class TestBulkActions:
         other = ApiClient(client)
         other.login(email="intruder@example.com")
 
-        status, body = other.post("/emails/bulk/trash/", {"email_ids": three_emails})
+        status, body = other.post("/emails/bulk-trash/", {"email_ids": three_emails})
 
         assert body["processed"] == 0 and len(body["failed"]) == 3
         assert counts(api)["inbox_total"] == 3

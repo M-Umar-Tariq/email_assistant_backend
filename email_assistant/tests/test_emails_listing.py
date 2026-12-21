@@ -171,3 +171,39 @@ def test_endpoints_require_authentication(api, library):
     api.token = None
     for path in ("/emails/", "/emails/stats/", "/emails/folder-counts/", "/emails/unique-senders/"):
         assert api.get(path)[0] == 401, path
+
+
+class TestFuzzyTokenLimit:
+    """A keyword longer than the cap is matched literally, not expanded."""
+
+    def test_a_very_long_keyword_still_matches_its_email(self, api, mailbox, inbox, synced):
+        from api.controllers.mail.services import MAX_FUZZY_TOKEN_LENGTH
+
+        word = "a" * (MAX_FUZZY_TOKEN_LENGTH + 10)
+        inbox("<long@x>", subject=f"about {word} here", minutes_ago=5)
+        synced()
+
+        status, body = api.get("/emails/", keyword=word)
+
+        assert status == 200 and len(body["emails"]) == 1
+
+    def test_a_short_keyword_matches_despite_punctuation(self, api, mailbox, inbox, synced):
+        inbox("<p@x>", subject="Re: in-voice attached", minutes_ago=5)
+        synced()
+
+        status, body = api.get("/emails/", keyword="invoice")
+
+        assert status == 200 and len(body["emails"]) == 1
+
+    def test_priority_filter(self, api, mailbox, inbox, synced):
+        inbox("<pri-high@x>", subject="Urgent matter", minutes_ago=5)
+        inbox("<pri-low@x>", subject="FYI note", minutes_ago=4)
+        synced()
+        email_metadata_col().update_one({"message_id": "<pri-high@x>"}, {"$set": {"priority": "high"}})
+        email_metadata_col().update_one({"message_id": "<pri-low@x>"}, {"$set": {"priority": "low"}})
+
+        status, body = api.get("/emails/", priority="high")
+        assert status == 200
+        subjects = [e["subject"] for e in body["emails"]]
+        assert "Urgent matter" in subjects
+        assert "FYI note" not in subjects

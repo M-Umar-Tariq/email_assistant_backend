@@ -9,11 +9,16 @@ from rest_framework.views import exception_handler as drf_exception_handler
 logger = logging.getLogger(__name__)
 
 
+# Keys that carry the message itself rather than the name of a field.
+_UNNAMED = ("detail", "non_field_errors")
+
+
 def _first_message(detail) -> str:
+    """One readable sentence, naming the field at fault when there is one."""
     if isinstance(detail, dict):
         for field, value in detail.items():
             message = _first_message(value)
-            return message if field == "non_field_errors" else f"{field}: {message}"
+            return message if field in _UNNAMED else f"{field}: {message}"
         return "Invalid request"
     if isinstance(detail, list):
         return _first_message(detail[0]) if detail else "Invalid request"

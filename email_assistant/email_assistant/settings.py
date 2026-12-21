@@ -63,7 +63,7 @@ CORS_ALLOW_CREDENTIALS = True
 CSRF_TRUSTED_ORIGINS = _env_list("CSRF_TRUSTED_ORIGINS")
 
 # ---------------------------------------------------------------------------
-# Django REST Framework (JWT auth is handled by api.authentication decorators)
+# Django REST Framework (JWT auth is handled by api.controllers.authentication.jwt decorators)
 # ---------------------------------------------------------------------------
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
@@ -94,8 +94,8 @@ QDRANT_TIMEOUT = int(os.getenv("QDRANT_TIMEOUT", "10"))
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
-# Optional faster/cheaper model used only for natural-language inbox filters.
-OPENAI_INBOX_FILTER_MODEL = os.getenv("OPENAI_INBOX_FILTER_MODEL", "").strip() or None
+OPENAI_FAST_MODEL = os.getenv("OPENAI_FAST_MODEL", "gpt-4o-mini")
+OPENAI_FLAGSHIP_MODEL = os.getenv("OPENAI_FLAGSHIP_MODEL", "gpt-4o")
 
 # ---------------------------------------------------------------------------
 # Cohere (reranking)
@@ -132,3 +132,18 @@ FRONTEND_APP_URL = os.getenv("FRONTEND_APP_URL", "http://localhost:3000")
 # ---------------------------------------------------------------------------
 CHUNK_SIZE_TOKENS = int(os.getenv("CHUNK_SIZE_TOKENS", "512"))
 CHUNK_OVERLAP_TOKENS = int(os.getenv("CHUNK_OVERLAP_TOKENS", "50"))
+
+# ---------------------------------------------------------------------------
+# System email (password reset and other transactional mail)
+# ---------------------------------------------------------------------------
+SYSTEM_SMTP_HOST = os.getenv("SYSTEM_SMTP_HOST", "")
+SYSTEM_SMTP_PORT = int(os.getenv("SYSTEM_SMTP_PORT", "587"))
+SYSTEM_SMTP_USER = os.getenv("SYSTEM_SMTP_USER", "")
+SYSTEM_SMTP_PASSWORD = os.getenv("SYSTEM_SMTP_PASSWORD", "")
+SYSTEM_SMTP_USE_TLS = os.getenv("SYSTEM_SMTP_USE_TLS", "true").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+SYSTEM_EMAIL_FROM = os.getenv("SYSTEM_EMAIL_FROM", "")
+SYSTEM_EMAIL_FROM_NAME = os.getenv("SYSTEM_EMAIL_FROM_NAME", "Smart Mail AI")

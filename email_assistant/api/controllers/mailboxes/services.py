@@ -1,180 +1,423 @@
+
+"""Services for mailbox management and Google OAuth connections."""
+
 from datetime import datetime, timezone
 
-from bson import ObjectId
-from bson.errors import InvalidId
+from api.controllers.mailboxes import dal
+from api.controllers.mailboxes.encryption import encrypt
+from api.controllers.mailboxes import google_oauth, imap
 
-from api.controllers.calendar.services import recompute_conflicts
-from api.emails import bodies
-from api.emails.queries import folder_query
-from api.mail import google_oauth, imap
-from api.utils.encryption import encrypt
-from api.utils.vector_store import delete_chunks
-from database.db import (
-    deleted_messages_col,
-    email_attachments_col,
-    email_metadata_col,
-    mailboxes_col,
-    meetings_col,
-)
 
+# --------------------------------------------------
+# Custom Exception
+# --------------------------------------------------
 
 class MailboxError(Exception):
     pass
 
 
-def find_mailbox(user_id: str, mailbox_id: str) -> dict | None:
-    try:
-        return mailboxes_col().find_one({"_id": ObjectId(mailbox_id), "user_id": user_id})
-    except (InvalidId, TypeError):
-        return None
+# --------------------------------------------------
+# Reuse Existing DAL Functions
+# --------------------------------------------------
+
+find_mailbox = dal.find_mailbox_by_id
+default_mailbox = dal.find_default_mailbox
 
 
-def default_mailbox(user_id: str) -> dict | None:
-    return mailboxes_col().find_one({"user_id": user_id}, sort=[("created_at", 1)])
-
+# --------------------------------------------------
+# List User Mailboxes
+# --------------------------------------------------
 
 def list_mailboxes(user_id: str) -> list[dict]:
-    return [_with_counts(doc) for doc in mailboxes_col().find({"user_id": user_id}).sort("created_at", -1)]
+
+    # Reset any stuck synchronization processes
+    dal.reset_stuck_syncs(user_id)
+
+    # Get user's mailboxes
+    mailboxes = dal.list_user_mailboxes(user_id)
+
+    # Add email counts to each mailbox
+    results = []
+
+    for mailbox in mailboxes:
+        results.append(
+            _with_counts(mailbox)
+        )
+
+    return results
 
 
-def get_mailbox(user_id: str, mailbox_id: str) -> dict | None:
-    doc = find_mailbox(user_id, mailbox_id)
-    return _with_counts(doc) if doc else None
+# --------------------------------------------------
+# Get Mailbox Details
+# --------------------------------------------------
+
+def get_mailbox(
+    user_id: str,
+    mailbox_id: str,
+) -> dict | None:
+
+    # Find mailbox
+    mailbox = find_mailbox(
+        user_id,
+        mailbox_id,
+    )
+
+    if not mailbox:
+        return None
+
+    # Add mailbox email statistics
+    return _with_counts(mailbox)
 
 
-def _ensure_unique(user_id: str, email: str) -> None:
-    if mailboxes_col().find_one({"user_id": user_id, "email": email}):
-        raise MailboxError("This mailbox is already connected.")
+# --------------------------------------------------
+# Check for Duplicate Mailbox
+# --------------------------------------------------
+
+def _ensure_unique(
+    user_id: str,
+    email: str,
+) -> None:
+
+    # Check whether mailbox already exists
+    existing = dal.find_mailbox_by_email(
+        user_id,
+        email,
+    )
+
+    if existing:
+        raise MailboxError(
+            "This mailbox is already connected."
+        )
 
 
-def create_mailbox(user_id: str, data: dict) -> dict:
+# --------------------------------------------------
+# Create IMAP Mailbox
+# --------------------------------------------------
+
+def create_mailbox(
+    user_id: str,
+    data: dict,
+) -> dict:
+
+    # Normalize email address
     email = data["email"].strip().lower()
+
+    # Check for duplicate mailbox
     _ensure_unique(user_id, email)
-    imap.verify_credentials(data["imap_host"], data["imap_port"], data["imap_secure"], data["username"], data["password"])
+
+    # Verify IMAP login credentials
+    imap.verify_credentials(
+        data["imap_host"],
+        data["imap_port"],
+        data["imap_secure"],
+        data["username"],
+        data["password"],
+    )
+
+    # Get current UTC time
     now = datetime.now(timezone.utc)
-    doc = {
+
+    # Prepare mailbox document
+    mailbox = {
         "user_id": user_id,
         "name": data["name"].strip(),
         "email": email,
         "color": data["color"],
+
+        # IMAP settings
         "imap_host": data["imap_host"].strip(),
         "imap_port": data["imap_port"],
         "imap_secure": data["imap_secure"],
+
+        # SMTP settings
         "smtp_host": data["smtp_host"].strip(),
         "smtp_port": data["smtp_port"],
         "smtp_secure": data["smtp_secure"],
+
+        # Authentication
         "username": data["username"].strip(),
         "auth_type": "password",
         "encrypted_password": encrypt(data["password"]),
+
+        # Synchronization
         "sync_status": "pending",
         "last_sync_at": None,
+
+        # Timestamps
         "created_at": now,
         "updated_at": now,
     }
-    doc["_id"] = mailboxes_col().insert_one(doc).inserted_id
-    return _with_counts(doc)
+
+    # Save mailbox in database
+    mailbox["_id"] = dal.insert_mailbox(mailbox)
+
+    # Return mailbox with email counts
+    return _with_counts(mailbox)
 
 
-def connect_google_mailbox(code: str, state: str) -> dict:
-    """Finish the Google OAuth flow: create (or reconnect) a Gmail mailbox."""
-    user_id = google_oauth.user_id_from_state(state)
+# --------------------------------------------------
+# Connect Google Mailbox
+# --------------------------------------------------
+
+def connect_google_mailbox(
+    code: str,
+    state: str,
+) -> dict:
+    """Complete Google OAuth and create or reconnect a Gmail mailbox."""
+
+    # Step 1: Read OAuth state
+    payload = google_oauth.payload_from_state(state)
+
+    user_id = payload["user_id"]
+
+    custom_name = (
+        payload.get("name") or ""
+    ).strip()
+
+    custom_color = (
+        payload.get("color") or ""
+    ).strip()
+
+    # Step 2: Exchange authorization code for tokens
     tokens = google_oauth.exchange_code(code)
-    access_token = (tokens.get("access_token") or "").strip()
-    refresh_token = (tokens.get("refresh_token") or "").strip()
-    if not access_token or not refresh_token:
-        raise MailboxError("Google did not return the required tokens.")
-    profile = google_oauth.fetch_userinfo(access_token)
-    email = (profile.get("email") or "").strip().lower()
-    if not email:
-        raise MailboxError("Google account email not found.")
 
+    access_token = (
+        tokens.get("access_token") or ""
+    ).strip()
+
+    refresh_token = (
+        tokens.get("refresh_token") or ""
+    ).strip()
+
+    # Step 3: Validate required tokens
+    if not access_token or not refresh_token:
+        raise MailboxError(
+            "Google did not return the required tokens."
+        )
+
+    # Step 4: Get Google account information
+    profile = google_oauth.fetch_userinfo(
+        access_token
+    )
+
+    email = (
+        profile.get("email") or ""
+    ).strip().lower()
+
+    if not email:
+        raise MailboxError(
+            "Google account email not found."
+        )
+
+    # Step 5: Prepare Google mailbox fields
     now = datetime.now(timezone.utc)
+
     fields = {
         "email": email,
-        "imap_host": "imap.gmail.com",
-        "imap_port": 993,
-        "imap_secure": True,
-        "smtp_host": "smtp.gmail.com",
-        "smtp_port": 587,
-        "smtp_secure": True,
+
+        # Gmail server settings
+        **google_oauth.GMAIL_SERVERS,
+
         "username": email,
         "auth_type": "google_oauth",
         "provider": "gmail",
         "updated_at": now,
-        **google_oauth.token_fields(access_token, tokens.get("expires_in"), refresh_token),
-    }
-    existing = mailboxes_col().find_one({"user_id": user_id, "email": email})
-    if existing:
-        mailboxes_col().update_one({"_id": existing["_id"]}, {"$set": fields})
-        return _serialize({**existing, **fields})
 
-    doc = {
+        # OAuth tokens
+        **google_oauth.token_fields(
+            access_token,
+            tokens.get("expires_in"),
+            refresh_token,
+        ),
+    }
+
+    # Step 6: Check whether mailbox already exists
+    existing = dal.find_mailbox_by_email(
+        user_id,
+        email,
+    )
+
+    if existing:
+
+        # Update mailbox name if provided
+        if custom_name:
+            fields["name"] = custom_name
+
+        # Update mailbox color if provided
+        if custom_color:
+            fields["color"] = custom_color
+
+        # Reconnect existing mailbox
+        dal.update_mailbox_fields(
+            existing["_id"],
+            fields,
+        )
+
+        # Return updated mailbox details
+        updated_mailbox = {
+            **existing,
+            **fields,
+        }
+
+        return _serialize(updated_mailbox)
+
+    # Step 7: Determine new mailbox name
+    default_name = (
+        (profile.get("name") or "").strip()
+        or email.split("@")[0]
+    )
+
+    # Step 8: Create new Gmail mailbox
+    mailbox = {
         **fields,
+
         "user_id": user_id,
-        "name": (profile.get("name") or "").strip() or email.split("@")[0],
-        "color": "#0ea5e9",
+        "name": custom_name or default_name,
+        "color": custom_color or "#0ea5e9",
         "encrypted_password": "",
+
         "sync_status": "pending",
         "last_sync_at": None,
         "created_at": now,
     }
-    doc["_id"] = mailboxes_col().insert_one(doc).inserted_id
-    return _serialize(doc)
+
+    # Step 9: Save mailbox
+    mailbox["_id"] = dal.insert_mailbox(mailbox)
+
+    # Step 10: Return mailbox information
+    return _serialize(mailbox)
 
 
-def update_mailbox(user_id: str, mailbox_id: str, data: dict) -> dict | None:
-    doc = find_mailbox(user_id, mailbox_id)
-    if not doc:
+# --------------------------------------------------
+# Update Mailbox
+# --------------------------------------------------
+
+def update_mailbox(
+    user_id: str,
+    mailbox_id: str,
+    data: dict,
+) -> dict | None:
+
+    # Find existing mailbox
+    mailbox = find_mailbox(
+        user_id,
+        mailbox_id,
+    )
+
+    if not mailbox:
         return None
-    mailboxes_col().update_one({"_id": doc["_id"]}, {"$set": {**data, "updated_at": datetime.now(timezone.utc)}})
-    return get_mailbox(user_id, mailbox_id)
+
+    # Prepare fields for update
+    updates = {
+        **data,
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+    # Update mailbox in database
+    dal.update_mailbox_fields(
+        mailbox["_id"],
+        updates,
+    )
+
+    # Return updated mailbox information
+    return get_mailbox(
+        user_id,
+        mailbox_id,
+    )
 
 
-def delete_mailbox(user_id: str, mailbox_id: str) -> bool:
-    doc = find_mailbox(user_id, mailbox_id)
-    if not doc:
+# --------------------------------------------------
+# Delete Mailbox
+# --------------------------------------------------
+
+def delete_mailbox(
+    user_id: str,
+    mailbox_id: str,
+) -> bool:
+
+    # Find existing mailbox
+    mailbox = find_mailbox(
+        user_id,
+        mailbox_id,
+    )
+
+    if not mailbox:
         return False
-    scope = {"user_id": user_id, "mailbox_id": mailbox_id}
-    email_ids = email_metadata_col().distinct("_id", scope)
-    meetings_col().delete_many({"user_id": user_id, "$or": [{"mailbox_id": mailbox_id}, {"email_id": {"$in": email_ids}}]})
-    email_metadata_col().delete_many(scope)
-    email_attachments_col().delete_many({"email_id": {"$in": email_ids}})
-    bodies.delete_for_scope(user_id, mailbox_id)
-    deleted_messages_col().delete_many(scope)
-    delete_chunks(user_id, mailbox_id=mailbox_id)
-    mailboxes_col().delete_one({"_id": doc["_id"]})
-    recompute_conflicts(user_id)
+
+    # Delete mailbox and related records
+    dal.delete_mailbox_cascade(
+        user_id,
+        mailbox,
+    )
+
     return True
 
 
-def _with_counts(doc: dict) -> dict:
-    user_id, mailbox_id = doc["user_id"], str(doc["_id"])
-    inbox = folder_query(user_id, "inbox", mailbox_id)
-    out = _serialize(doc)
-    out["total_emails"] = email_metadata_col().count_documents(inbox)
-    out["unread"] = email_metadata_col().count_documents({"$and": [inbox, {"read": False}]})
-    return out
+# --------------------------------------------------
+# Add Email Counts to Mailbox
+# --------------------------------------------------
 
+def _with_counts(doc: dict) -> dict:
+
+    user_id = doc["user_id"]
+    mailbox_id = str(doc["_id"])
+
+    # Get mailbox email statistics
+    total, unread = dal.mailbox_email_stats(
+        user_id,
+        mailbox_id,
+    )
+
+    # Serialize mailbox
+    result = _serialize(doc)
+
+    # Add email counts
+    result["total_emails"] = total
+    result["unread"] = unread
+
+    return result
+
+
+# --------------------------------------------------
+# Serialize Mailbox
+# --------------------------------------------------
 
 def _serialize(doc: dict) -> dict:
+    """Convert mailbox document into an API response."""
+
     return {
         "id": str(doc["_id"]),
         "name": doc.get("name", ""),
         "email": doc.get("email", ""),
         "color": doc.get("color", "#0ea5e9"),
+
+        # Provider information
         "provider": doc.get("provider", "imap"),
         "auth_type": doc.get("auth_type", "password"),
+
+        # IMAP settings
         "imap_host": doc.get("imap_host", ""),
         "imap_port": doc.get("imap_port", 993),
         "imap_secure": doc.get("imap_secure", True),
+
+        # SMTP settings
         "smtp_host": doc.get("smtp_host", ""),
         "smtp_port": doc.get("smtp_port", 587),
         "smtp_secure": doc.get("smtp_secure", True),
+
+        # Mailbox username
         "username": doc.get("username", ""),
+
+        # Synchronization information
         "last_sync_at": doc.get("last_sync_at"),
         "last_sync_error": doc.get("last_sync_error"),
         "sync_status": doc.get("sync_status", "pending"),
-        "sync_total_fetched": int(doc.get("sync_total_fetched") or 0),
-        "sync_processed": int(doc.get("sync_processed") or 0),
+        "sync_total_fetched": int(
+            doc.get("sync_total_fetched") or 0
+        ),
+        "sync_processed": int(
+            doc.get("sync_processed") or 0
+        ),
+
         "created_at": doc.get("created_at"),
     }
